@@ -77,10 +77,49 @@ public:
   virtual auto cancel() noexcept -> void = 0;
 
   /// Shuts the connection down in both directions, so its peer sees it end,
-  /// without touching anything else of the session; any thread may call it.
-  /// For a runtime that is shut down, whose strands run nothing any more: the
-  /// session's own handlers would never end the connection.
+  /// without touching anything else of the session. For a runtime that is shut
+  /// down, whose strands run nothing any more: the session's own handlers would
+  /// never end the connection. It runs outside the session's strand, so only
+  /// where no other thread can be inside one of the session's handlers, which
+  /// may close the same socket (HttpServerRuntime::Impl::connectionsEndHere()).
   virtual auto abandon() noexcept -> void = 0;
+};
+
+/// Work handed to the strand of a session from outside it - a deferred request's continuation,
+/// a request handler's answer, the result of a second pass - together with the session it runs
+/// on (SessionHandoff). The strand's queue holds it only weakly; from the hand-over until the
+/// strand takes it, its owner is the session registry of the run (SessionRegistry::park()).
+/// Nothing runs the strands of a runtime that is shut down and runs its own contexts: work queued
+/// there would stay, with everything it holds, for as long as the runtime's context - for ever
+/// when it holds the runtime itself, as a continuation of the runner does (it holds the runner's
+/// servers, which hold their runtime). The shutdown of such a runtime takes the work the registry
+/// still holds and destroys it (ServerSharedState::releaseAtShutdown), as the runtime's drain
+/// destroys the work queued on its executors. The strands of an adopted runtime run on the
+/// application's context, which its shutdown does not stop: that context still runs the work
+/// handed over before the shutdown, and the shutdown leaves it parked for it - except what waits
+/// behind other work of the same strand, which the strand goes on to through the runtime's
+/// executor, which runs nothing once the runtime is shut down: that goes with the context. A
+/// context destroyed first - the application's, under an adopted runtime - destroys the strand's
+/// weak reference unrun, and that takes the work out of the registry and destroys it
+/// (DeferredResponseWaiter::handOff()).
+class StrandHandoff
+{
+public:
+  StrandHandoff() = default;
+  virtual ~StrandHandoff() = default;
+  StrandHandoff(const StrandHandoff &) = delete;
+  StrandHandoff(StrandHandoff &&) = delete;
+  auto operator=(const StrandHandoff &) -> StrandHandoff & = delete;
+  auto operator=(StrandHandoff &&) -> StrandHandoff & = delete;
+
+  /// Runs the work, once, on the session's strand.
+  virtual auto run() -> void = 0;
+
+private:
+  friend class SessionRegistry;
+
+  /// Its place among the registry's parked handoffs; guarded by the registry's mutex.
+  std::list<std::shared_ptr<StrandHandoff>>::iterator position_;
 };
 
 /// Registry of live sessions with O(1) unregister-on-finish and a bounded
@@ -128,42 +167,102 @@ public:
   /// Cancels every live session, each on its own strand. No clear() here:
   /// the aborted handlers finish their sessions during the shutdown drain,
   /// and each unregisters itself — clearing first would leave their kept
-  /// positions dangling.
+  /// positions dangling. Outside the lock: a cancel that runs at once, on a
+  /// thread that is on the session's strand already, may hand work to that
+  /// strand (park()).
   auto cancelAll() -> void
   {
-    const std::scoped_lock lock(mutex_);
-    for (auto &weakSession : sessions_)
+    for (const std::shared_ptr<Session> &session : liveSessions())
     {
-      if (const auto session = weakSession.lock())
-      {
-        session->cancel();
-      }
+      session->cancel();
     }
   }
 
   /// Calls abandon() of every live session.
   auto abandonAll() -> void
   {
-    std::vector<std::shared_ptr<Session>> live;
-    {
-      const std::scoped_lock lock(mutex_);
-      for (auto &weakSession : sessions_)
-      {
-        if (auto session = weakSession.lock())
-        {
-          live.push_back(std::move(session));
-        }
-      }
-    }
-    for (const std::shared_ptr<Session> &session : live)
+    for (const std::shared_ptr<Session> &session : liveSessions())
     {
       session->abandon();
     }
   }
 
+  /// Holds @p handoff from its hand-over until take() or releaseParked(). False once the shutdown
+  /// of the run's runtime closed the registry (refuseParking(), releaseParked()): @p handoff
+  /// stays the caller's.
+  [[nodiscard]] auto park(const std::shared_ptr<StrandHandoff> &handoff) -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    if (parking_ != Parking::kOpen)
+    {
+      return false;
+    }
+    parked_.push_front(handoff);
+    handoff->position_ = parked_.begin();
+    return true;
+  }
+
+  /// Lets go of @p handoff, which its strand is about to run; the caller holds it, so it is not
+  /// destroyed here. Nothing once releaseParked() took it.
+  auto take(StrandHandoff &handoff) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    if (parking_ != Parking::kReleased)
+    {
+      parked_.erase(handoff.position_);
+    }
+  }
+
+  /// park() refuses from now on; what is parked stays for the strand closures that hold it.
+  /// Called by the shutdown of an adopted run's runtime, whose strands the application's context
+  /// runs: that context still runs those closures, or destroys them with itself.
+  auto refuseParking() -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    parking_ = Parking::kRefused;
+  }
+
+  /// Takes every handoff still parked, for the caller to destroy outside the lock; park()
+  /// refuses from now on. Called by the shutdown of the run's runtime when it runs its own
+  /// contexts, whose strands run nothing any more.
+  [[nodiscard]] auto releaseParked() -> std::list<std::shared_ptr<StrandHandoff>>
+  {
+    std::list<std::shared_ptr<StrandHandoff>> released;
+    const std::scoped_lock lock(mutex_);
+    parking_ = Parking::kReleased;
+    released.swap(parked_);
+    return released;
+  }
+
 private:
+  auto liveSessions() -> std::vector<std::shared_ptr<Session>>
+  {
+    std::vector<std::shared_ptr<Session>> live;
+    const std::scoped_lock lock(mutex_);
+    for (auto &weakSession : sessions_)
+    {
+      if (auto session = weakSession.lock())
+      {
+        live.push_back(std::move(session));
+      }
+    }
+    return live;
+  }
+
+  /// Whether park() still holds handoffs, and who has the ones parked once it does not.
+  enum class Parking : std::uint8_t
+  {
+    kOpen,
+    /// refuseParking(): the parked handoffs stay until their strand closures take them.
+    kRefused,
+    /// releaseParked(): the caller took the parked handoffs.
+    kReleased,
+  };
+
   std::mutex mutex_;
   std::list<std::weak_ptr<Session>> sessions_;
+  std::list<std::shared_ptr<StrandHandoff>> parked_;
+  Parking parking_ = Parking::kOpen;
 };
 
 /// The runtime of a run, held for the run's sessions until the runtime is shut down. While the
@@ -199,12 +298,42 @@ struct ServerSharedState
     , sessionOptions(std::move(optionsOfSessions))
     , guardedSecondPassHop(std::move(secondPassHop))
     , runtimeUntilShutdown(std::make_shared<RuntimeUntilShutdown>(runtimeOfRun))
-    , releaseAtShutdown(runtime::RuntimeIoAccess::shutdownToken(*runtimeOfRun).subscribeInline([held = runtimeUntilShutdown]() -> void { held->release(); }))
+    , releaseAtShutdown(
+        runtime::RuntimeIoAccess::shutdownToken(*runtimeOfRun)
+          .subscribeInline(
+            [held = runtimeUntilShutdown, weakRegistry = std::weak_ptr<SessionRegistry>(registry), adopted = runtime::RuntimeIoAccess::isAdopted(*runtimeOfRun)]() -> void
+            {
+              // The work no strand runs any more goes first, destroyed here
+              // outside the registry's lock, while the hold still keeps the
+              // runtime. A parked handoff holds its session and with it this
+              // state: a registry that is gone holds none. An adopted runtime's
+              // strands run on the application's context, which still runs the
+              // work parked for them, or destroys it with itself: it stays.
+              if (const std::shared_ptr<SessionRegistry> parkedIn = weakRegistry.lock())
+              {
+                if (adopted)
+                {
+                  parkedIn->refuseParking();
+                }
+                else
+                {
+                  static_cast<void>(parkedIn->releaseParked());
+                }
+              }
+              held->release();
+            }))
   {
   }
 
-  SessionRegistry registry;
+  /// The live sessions of the run and the work handed to their strands (StrandHandoff). The
+  /// release at the runtime's shutdown (releaseAtShutdown) holds it weakly.
+  const std::shared_ptr<SessionRegistry> registry = std::make_shared<SessionRegistry>();
   std::atomic<std::size_t> activeConnections {0};
+  /// Whether the run's connections run on the runtime's own threads - the worker threads of a
+  /// runtime with threads, the thread that drives a manual one - rather than on threads of the
+  /// application, which run an adopted runtime. Set by the accept chain, which runs on the
+  /// threads the connections run on, before it registers a connection.
+  std::atomic<bool> connectionsOnOwnThreads {false};
   /// Tracks the running request-handler frames so stop() can wait for them without
   /// self-joining. Closed by the stop() that ends the run.
   ::mcp::detail::AsyncScope handlerScope;
@@ -258,6 +387,27 @@ struct HeldSession
 
   std::shared_ptr<runtime::Runtime> runtime;
   std::shared_ptr<Derived> session;
+};
+
+/// The StrandHandoff of a session of type Derived: @p Work is called with the session, on its
+/// strand.
+template<typename Derived, typename Work>
+class SessionHandoff final : public StrandHandoff
+{
+public:
+  SessionHandoff(std::shared_ptr<Derived> session, Work work)
+    : session_(std::move(session))
+    , work_(std::move(work))
+  {
+  }
+
+  [[nodiscard]] auto session() const noexcept -> const std::shared_ptr<Derived> & { return session_; }
+
+  auto run() -> void override { work_(*session_); }
+
+private:
+  std::shared_ptr<Derived> session_;
+  Work work_;
 };
 
 #if MCP_SDK_ENABLE_TLS
@@ -853,24 +1003,90 @@ protected:
 
   /// The resume function of this session's request. It holds the session
   /// weakly, so a handler that keeps it does not keep the connection, and it
-  /// holds no execution context: while it posts the continuation it holds the
-  /// runtime (and with it the executor the strand runs on) and then the session
-  /// (HeldSession), and a resume that finds either gone does nothing. Its last
-  /// reference is therefore droppable on a foreign thread after stop() (row G-34).
-  /// Nothing runs the strand of a runtime that is shut down: a continuation
-  /// posted there would stay queued, with all it holds, as long as the context.
-  /// A resume on a shut-down runtime destroys its continuation instead.
+  /// holds no execution context: while it hands the continuation over it holds
+  /// the runtime (and with it the executor the strand runs on) and then the
+  /// session (HeldSession), and a resume that finds either gone does nothing.
+  /// Its last reference is therefore droppable on a foreign thread after
+  /// stop() (row G-34). The continuation goes to the strand as a StrandHandoff:
+  /// one handed over after the runtime's shutdown is destroyed on the calling
+  /// thread, and one still queued when the runtime shuts down on the thread that
+  /// shuts it down - except on an adopted runtime, whose context still runs it.
   auto makeResumeFunction(unsigned httpVersion) -> http::HttpResumeFunction
   {
     Derived &session = derived();
     return [weakRuntime = session.shared_->runtime, weakSession = session.weak_from_this(), httpVersion](http::HttpResponseContinuation continuation) -> void
     {
-      if (const HeldSession<Derived> held = HeldSession<Derived>::lock(weakRuntime, weakSession); held.session != nullptr && !held.runtime->isShutdown())
+      if (const HeldSession<Derived> held = HeldSession<Derived>::lock(weakRuntime, weakSession); held.session != nullptr)
       {
-        asio::post(held.session->strand_,
-                   [self = held.session, httpVersion, continuation = std::move(continuation)]() mutable -> void { self->onDeferredResume(httpVersion, std::move(continuation)); });
+        handOff(held.session,
+                [httpVersion, continuation = std::move(continuation)](Derived &self) mutable -> void { self.onDeferredResume(httpVersion, std::move(continuation)); });
       }
     };
+  }
+
+  /// Hands @p work to the strand of @p session from outside it (StrandHandoff); the strand calls
+  /// it with the session. Once the run's runtime is shut down the work is destroyed instead: on
+  /// this thread when the shutdown came first, else on the thread that shut the runtime down -
+  /// unless the runtime is adopted: the application's context then still runs the closure.
+  /// Work whose strand closure is destroyed unrun - its context is destroyed, or was shut down
+  /// before the post - is destroyed with that closure (Ticket), which holds it only weakly, so
+  /// the queue never keeps the session, and with it the runtime, alive.
+  template<typename Work>
+  static auto handOff(const std::shared_ptr<Derived> &session, Work work) -> void
+  {
+    /// The strand closure's reference to the parked handoff: the closure takes the handoff out
+    /// of the registry and runs it; a ticket destroyed with the handoff still parked takes it out
+    /// and destroys it unrun.
+    struct Ticket
+    {
+      Ticket() = default;
+      ~Ticket()
+      {
+        try
+        {
+          static_cast<void>(take());
+        }
+        catch (...)
+        {
+          // Only the registry's lock throws: the work stays parked, until the runtime's shutdown
+          // unless the runtime is adopted.
+        }
+      }
+      Ticket(const Ticket &) = delete;
+      Ticket(Ticket &&) = delete;
+      auto operator=(const Ticket &) -> Ticket & = delete;
+      auto operator=(Ticket &&) -> Ticket & = delete;
+
+      /// The parked handoff, taken out of the registry; null once taken, or released by the
+      /// runtime's shutdown.
+      auto take() -> std::shared_ptr<SessionHandoff<Derived, Work>>
+      {
+        std::shared_ptr<SessionHandoff<Derived, Work>> taken = std::exchange(handoff, {}).lock();
+        if (taken != nullptr)
+        {
+          taken->session()->shared_->registry->take(*taken);
+        }
+        return taken;
+      }
+
+      std::weak_ptr<SessionHandoff<Derived, Work>> handoff;
+    };
+
+    const auto handoff = std::make_shared<SessionHandoff<Derived, Work>>(session, std::move(work));
+    if (!session->shared_->registry->park(handoff))
+    {
+      return;
+    }
+    const auto ticket = std::make_shared<Ticket>();
+    ticket->handoff = handoff;
+    asio::post(session->strand_,
+               [ticket]() -> void
+               {
+                 if (const std::shared_ptr<SessionHandoff<Derived, Work>> taken = ticket->take())
+                 {
+                   taken->run();
+                 }
+               });
   }
 
   /// Called once the handler returned no response. @p holdLease is the
@@ -972,9 +1188,9 @@ protected:
         const std::shared_ptr<Derived> &self = owner.session;
         HoldLease held = std::move(*carried);
         http::ServerResponse result = self->runUnderHold(continuation, held);
-        asio::post(self->strand_,
-                   [self, httpVersion, result = std::move(result), held = std::move(held)]() mutable -> void
-                   { self->finishHoppedDelivery(httpVersion, std::move(result), std::move(held)); });
+        handOff(self,
+                [httpVersion, result = std::move(result), held = std::move(held)](Derived &delivered) mutable -> void
+                { delivered.finishHoppedDelivery(httpVersion, std::move(result), std::move(held)); });
       };
       const auto hook = session.shared_->guardedSecondPassHop;
       asio::post(handlerExecutor, [hook, body]() { hook(body); });
@@ -1476,7 +1692,7 @@ public:
     // stop() returned.
     if (position_.has_value())
     {
-      shared_->registry.unregisterSession(*position_);
+      shared_->registry->unregisterSession(*position_);
       position_.reset();
       shared_->activeConnections.fetch_sub(1);
     }
@@ -1594,46 +1810,47 @@ private:
         // Row G-79: pick up the settle record the authorization step
         // may have filled (frame-holding form only). Read here, on the
         // handler-executor thread right after the handler returned; the
-        // strand post below orders the read against the session strand.
+        // hand-over to the strand below orders the read against the session
+        // strand.
         std::shared_ptr<detail::DeferredSettleRecord> settleRecord;
         if (holdFrame && translated->deferredSettle != nullptr)
         {
           settleRecord = translated->deferredSettle;
         }
-        asio::post(self->strand_,
-                   [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease), stoppedFromInside, settleRecord]() mutable -> void
-                   {
-                     if (response.has_value())
-                     {
-                       self->handlerActive_ = false;
-                       self->sendResponse(httpVersion, std::move(*response));
-                       return;
-                     }
-                     const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
-                     if (self->cancelled_ && !serverSettleable && (!holdLease.has_value() || stoppedFromInside))
-                     {
-                       // Shutting down, and a plain deferral or one whose handler
-                       // call stopped the runtime itself (that stop() returned
-                       // without waiting for it): the wait was never established.
-                       // Fail the request by closing it.
-                       self->handlerActive_ = false;
-                       beast::error_code ec;
-                       self->stream_.socket().cancel(ec);
-                       self->finish();
-                       return;
-                     }
-                     // Deferred: a plain deferral ends the in-flight mark here;
-                     // a frame-holding deferral keeps it (the delivery clears
-                     // it) and moves the lease into the wait, on a cancelled
-                     // session too: cancel() skipped under the handler call,
-                     // and stop() waits for the answer it deferred. A cancelled
-                     // server-settleable wait is settled by awaitDeferredResponse.
-                     if (!holdLease.has_value())
-                     {
-                       self->handlerActive_ = false;
-                     }
-                     self->awaitDeferredResponse(httpVersion, std::move(holdLease), std::move(settleRecord));
-                   });
+        handOff(self,
+                [response = std::move(response), httpVersion, holdLease = std::move(holdLease), stoppedFromInside, settleRecord](PlainSession &session) mutable -> void
+                {
+                  if (response.has_value())
+                  {
+                    session.handlerActive_ = false;
+                    session.sendResponse(httpVersion, std::move(*response));
+                    return;
+                  }
+                  const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
+                  if (session.cancelled_ && !serverSettleable && (!holdLease.has_value() || stoppedFromInside))
+                  {
+                    // Shutting down, and a plain deferral or one whose handler
+                    // call stopped the runtime itself (that stop() returned
+                    // without waiting for it): the wait was never established.
+                    // Fail the request by closing it.
+                    session.handlerActive_ = false;
+                    beast::error_code ec;
+                    session.stream_.socket().cancel(ec);
+                    session.finish();
+                    return;
+                  }
+                  // Deferred: a plain deferral ends the in-flight mark here;
+                  // a frame-holding deferral keeps it (the delivery clears
+                  // it) and moves the lease into the wait, on a cancelled
+                  // session too: cancel() skipped under the handler call,
+                  // and stop() waits for the answer it deferred. A cancelled
+                  // server-settleable wait is settled by awaitDeferredResponse.
+                  if (!holdLease.has_value())
+                  {
+                    session.handlerActive_ = false;
+                  }
+                  session.awaitDeferredResponse(httpVersion, std::move(holdLease), std::move(settleRecord));
+                });
       });
     return std::nullopt;
   }
@@ -1901,7 +2118,7 @@ public:
     // stop() returned.
     if (position_.has_value())
     {
-      shared_->registry.unregisterSession(*position_);
+      shared_->registry->unregisterSession(*position_);
       position_.reset();
       shared_->activeConnections.fetch_sub(1);
     }
@@ -2019,46 +2236,47 @@ private:
         // Row G-79: pick up the settle record the authorization step
         // may have filled (frame-holding form only). Read here, on the
         // handler-executor thread right after the handler returned; the
-        // strand post below orders the read against the session strand.
+        // hand-over to the strand below orders the read against the session
+        // strand.
         std::shared_ptr<detail::DeferredSettleRecord> settleRecord;
         if (holdFrame && translated->deferredSettle != nullptr)
         {
           settleRecord = translated->deferredSettle;
         }
-        asio::post(self->strand_,
-                   [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease), stoppedFromInside, settleRecord]() mutable -> void
-                   {
-                     if (response.has_value())
-                     {
-                       self->handlerActive_ = false;
-                       self->sendResponse(httpVersion, std::move(*response));
-                       return;
-                     }
-                     const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
-                     if (self->cancelled_ && !serverSettleable && (!holdLease.has_value() || stoppedFromInside))
-                     {
-                       // Shutting down, and a plain deferral or one whose handler
-                       // call stopped the runtime itself (that stop() returned
-                       // without waiting for it): the wait was never established.
-                       // Fail the request by closing it.
-                       self->handlerActive_ = false;
-                       beast::error_code ec;
-                       beast::get_lowest_layer(self->stream_).socket().cancel(ec);
-                       self->finish();
-                       return;
-                     }
-                     // Deferred: a plain deferral ends the in-flight mark here;
-                     // a frame-holding deferral keeps it (the delivery clears
-                     // it) and moves the lease into the wait, on a cancelled
-                     // session too: cancel() skipped under the handler call,
-                     // and stop() waits for the answer it deferred. A cancelled
-                     // server-settleable wait is settled by awaitDeferredResponse.
-                     if (!holdLease.has_value())
-                     {
-                       self->handlerActive_ = false;
-                     }
-                     self->awaitDeferredResponse(httpVersion, std::move(holdLease), std::move(settleRecord));
-                   });
+        handOff(self,
+                [response = std::move(response), httpVersion, holdLease = std::move(holdLease), stoppedFromInside, settleRecord](TlsSession &session) mutable -> void
+                {
+                  if (response.has_value())
+                  {
+                    session.handlerActive_ = false;
+                    session.sendResponse(httpVersion, std::move(*response));
+                    return;
+                  }
+                  const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
+                  if (session.cancelled_ && !serverSettleable && (!holdLease.has_value() || stoppedFromInside))
+                  {
+                    // Shutting down, and a plain deferral or one whose handler
+                    // call stopped the runtime itself (that stop() returned
+                    // without waiting for it): the wait was never established.
+                    // Fail the request by closing it.
+                    session.handlerActive_ = false;
+                    beast::error_code ec;
+                    beast::get_lowest_layer(session.stream_).socket().cancel(ec);
+                    session.finish();
+                    return;
+                  }
+                  // Deferred: a plain deferral ends the in-flight mark here;
+                  // a frame-holding deferral keeps it (the delivery clears
+                  // it) and moves the lease into the wait, on a cancelled
+                  // session too: cancel() skipped under the handler call,
+                  // and stop() waits for the answer it deferred. A cancelled
+                  // server-settleable wait is settled by awaitDeferredResponse.
+                  if (!holdLease.has_value())
+                  {
+                    session.handlerActive_ = false;
+                  }
+                  session.awaitDeferredResponse(httpVersion, std::move(holdLease), std::move(settleRecord));
+                });
       });
     return std::nullopt;
   }
@@ -2148,7 +2366,7 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
   /// until that stop() has returned, and throws std::logic_error instead when it is called from
   /// inside the work that stop() waits for (calledFromWorkLocked()) or by that stop() itself,
   /// and std::runtime_error once the runtime is shut down when it is called on one of the
-  /// runtime's own threads (awaitStopInProgress()).
+  /// runtime's own threads or inside its shutdown() (awaitStopInProgress()).
   auto start() -> void
   {
     for (;;)
@@ -2189,14 +2407,15 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
   static constexpr std::chrono::milliseconds kShutdownCheckInterval {50};
 
   /// Waits until the stop() in progress has returned. Once @p runtimeOfStop, the runtime of the
-  /// run that stop() ends, is shut down, a call on one of its own threads stops waiting and
-  /// returns false: that stop() waits until the runtime's threads are joined, this one among
-  /// them.
+  /// run that stop() ends, is shut down, that stop() waits until the runtime's threads are joined
+  /// and until the delivery of the runtime's shutdown has ended (endOnShutDownRuntime()): a call
+  /// on one of those threads, or on a thread inside that runtime's shutdown() - a server whose
+  /// last reference the shutdown lets go of is destroyed there - stops waiting and returns false.
   [[nodiscard]] auto awaitStopInProgress(const runtime::Runtime *runtimeOfStop) noexcept -> bool
   {
     for (bool returned = stopWork_.join(std::chrono::milliseconds {0}); !returned; returned = stopWork_.join(kShutdownCheckInterval))
     {
-      if (runtimeOfStop != nullptr && isThreadOfShutDownRuntime(*runtimeOfStop))
+      if (runtimeOfStop != nullptr && (isThreadOfShutDownRuntime(*runtimeOfStop) || runtime::RuntimeIoAccess::runningInShutdown(*runtimeOfStop)))
       {
         return false;
       }
@@ -2332,8 +2551,9 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
   /// Ends the run, or waits until the stop() that ends it has finished. A stop() that finds
   /// another one under way waits until that one has returned, so it returns with the same
   /// guarantees - unless it is called from inside the work that stop() waits for
-  /// (calledFromWorkLocked()), or on one of the runtime's own threads once the runtime is shut
-  /// down (awaitStopInProgress()): such a call returns without waiting for it.
+  /// (calledFromWorkLocked()), or on one of the runtime's own threads or inside its shutdown()
+  /// once the runtime is shut down (awaitStopInProgress()): such a call returns without waiting
+  /// for it.
   auto stop() noexcept -> void
   {
     bool calledFromWork = false;
@@ -2413,7 +2633,7 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
     // operations finish the sessions, which unregister themselves from the
     // run's registry. Sessions that end after this returns touch only the
     // state of their run, which outlives them.
-    shared_->registry.cancelAll();
+    shared_->registry->cancelAll();
     return stopWork_.tryEnter();
   }
 
@@ -2452,26 +2672,54 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
   /// is on its way to one; called on one of those threads it joins none. A stop() that waits for
   /// this one on one of those threads therefore returns without waiting (awaitStopInProgress()).
   /// Then shuts every live connection down, so each peer sees its request end without an
-  /// answer, and waits only for the calls of application code that still run
-  /// (ServerSharedState::applicationCalls) instead of the holds, unless @p handlerScopeJoined.
-  /// The connections stay in the runtime's context, which nothing runs any more, and go with it
-  /// once the runtime goes: the shutdown ended their hold on it (ServerSharedState::runtime).
+  /// answer - where no other thread can still run one of them (connectionsEndHere()) - and waits
+  /// only for the calls of application code that still run (ServerSharedState::applicationCalls)
+  /// instead of the holds, unless @p handlerScopeJoined. The connections stay in the context
+  /// they run on, and go with it - with the runtime once it goes: the shutdown ended their hold
+  /// on it (ServerSharedState::runtime).
   auto endOnShutDownRuntime(bool handlerScopeJoined) noexcept -> void
   {
     runtime_->shutdown();
-    try
+    if (connectionsEndHere())
     {
-      shared_->registry.abandonAll();
-    }
-    catch (...)
-    {
-      // An allocation failed: the connections stay open until their peers give up.
-      reportCurrentException(options_.errorReporter, "HttpServerRuntime");
+      try
+      {
+        shared_->registry->abandonAll();
+      }
+      catch (...)
+      {
+        // An allocation failed: the connections stay open until their peers give up.
+        reportCurrentException(options_.errorReporter, "HttpServerRuntime");
+      }
     }
     if (!handlerScopeJoined)
     {
       shared_->applicationCalls.join();
     }
+  }
+
+  /// Whether the stop() that ends a run on a shut-down runtime may shut the run's connections
+  /// down on its own thread (Session::abandon()): only where no other thread can be inside a
+  /// handler of one of them, which may close the same socket - beast's timeout closes it on the
+  /// connection's strand - or reuse its descriptor. Once the runtime is shut down no strand is
+  /// started any more, but one that ran at that moment runs the handlers it took on to their
+  /// end. No other thread runs the connections
+  /// - of a runtime with threads, when the stop() is not made on one of them: the shutdown has
+  ///   joined every one of them;
+  /// - of a manual runtime, when the stop() is made from inside its poll(): only the thread that
+  ///   drives it runs them.
+  /// Any other connection is left to the context it runs on: an adopted runtime's to the
+  /// application's threads, which its shutdown does not join; the others to their runtime, whose
+  /// other threads end their handlers on their own or which another thread may drive. They go
+  /// with that context.
+  [[nodiscard]] auto connectionsEndHere() const noexcept -> bool
+  {
+    if (!shared_->connectionsOnOwnThreads.load())
+    {
+      return false;
+    }
+    const bool onOwnThread = runtime::RuntimeIoAccess::runningInOwnThread(*runtime_);
+    return runtime_->isManual() ? onOwnThread : !onOwnThread;
   }
 
   [[nodiscard]] auto isRunning() const noexcept -> bool { return running_.load(); }
@@ -2540,11 +2788,13 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
       handler = requestHandler_;
     }
 
+    // The connections of a run run where its accept chain runs.
+    shared_->connectionsOnOwnThreads.store(runtime::RuntimeIoAccess::runningInOwnThread(*runtime_));
     if (options_.tls.has_value())
     {
 #if MCP_SDK_ENABLE_TLS
       auto session = std::make_shared<TlsSession>(shared_, std::move(socket), tlsContext_, handler);
-      session->setRegistryPosition(shared_->registry.registerSession(session));
+      session->setRegistryPosition(shared_->registry->registerSession(session));
       session->start();
 #else
       // TLS configured but SDK built without TLS — reject and release the admission slot.
@@ -2555,7 +2805,7 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
     else
     {
       auto session = std::make_shared<PlainSession>(shared_, std::move(socket), handler);
-      session->setRegistryPosition(shared_->registry.registerSession(session));
+      session->setRegistryPosition(shared_->registry->registerSession(session));
       session->start();
     }
 

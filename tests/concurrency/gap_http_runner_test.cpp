@@ -14,6 +14,7 @@
 #include <functional>
 #include <future>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -24,18 +25,27 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#endif
 
 #include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/execution/blocking.hpp>
+#include <boost/asio/execution/context.hpp>
+#include <boost/asio/execution_context.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/query.hpp>
+#include <boost/asio/require.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/oauth_server_authorization_options.hpp>
 #include <mcp/auth/oauth_token_verification_request.hpp>
 #include <mcp/auth/oauth_token_verification_result.hpp>
 #include <mcp/auth/oauth_token_verifier.hpp>
+#include <mcp/detail/completion.hpp>
 #include <mcp/http/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/runtime/runtime.hpp>
@@ -70,6 +80,7 @@ constexpr auto kIdleMargin = std::chrono::milliseconds {150};
 constexpr std::uint16_t kHttpOk = 200;
 constexpr std::uint16_t kHttpAccepted = 202;
 constexpr std::uint16_t kHttpNoContent = 204;
+constexpr std::uint16_t kHttpBadRequest = 400;
 constexpr std::uint16_t kHttpNotFound = 404;
 
 constexpr std::string_view kLegacyVersion = mcp::sdk::kProtocolVersion20251125;
@@ -78,6 +89,11 @@ constexpr std::string_view kAfterHoldMethod = "test/after-hold";
 constexpr std::string_view kSessionNoteMethod = "test/session-note";
 constexpr std::string_view kBroadcastMethod = "test/stateless-broadcast";
 constexpr std::string_view kUnknownSessionId = "unknown-session-0123456789abcdef";
+constexpr std::string_view kCreatorNoteMethod = "test/stateless-creator-note";
+constexpr std::string_view kFollowerNoteMethod = "test/stateless-follower-note";
+constexpr std::string_view kLaterNoteMethod = "test/stateless-later-note";
+/// The tool that records its call in the order the servers saw their messages (Hooks::record()).
+constexpr std::string_view kRecordTool = "record";
 
 /// One-shot gate: open() releases every present and later wait.
 class Gate
@@ -116,8 +132,34 @@ struct Hooks
 
   std::atomic<int> factoryCalls {0};
   std::atomic<int> blockedFactoryCall {0};
+  /// How many factory calls, the blocked one first, throw instead of building a server.
+  std::atomic<int> failingFactoryCalls {0};
   Gate factoryEntered;
   Gate factoryRelease;
+  /// The runtime the servers the test factory builds run on; Runtime::shared() when empty. Set
+  /// before the runner starts.
+  std::shared_ptr<mcp::runtime::Runtime> serverRuntime;
+
+  /// Notifications kCreatorNoteMethod and kFollowerNoteMethod the servers received.
+  std::atomic<int> creatorNotes {0};
+  std::atomic<int> followerNotes {0};
+
+  /// The order in which the servers' handlers saw the recorded messages: the method of each
+  /// notification above and kLaterNoteMethod, the name of the kRecordTool tool.
+  auto record(std::string message) -> void
+  {
+    const std::scoped_lock lock(recordedMutex);
+    recordedMessages.push_back(std::move(message));
+  }
+
+  [[nodiscard]] auto recorded() -> std::vector<std::string>
+  {
+    const std::scoped_lock lock(recordedMutex);
+    return recordedMessages;
+  }
+
+  std::mutex recordedMutex;
+  std::vector<std::string> recordedMessages;
 
   auto lockAskServer() -> std::shared_ptr<mcp::server::Server>
   {
@@ -450,11 +492,13 @@ auto makeNotification(std::string_view method) -> mcp::jsonrpc::Notification
 ///   the reply inline, like examples/bidirectional_sampling_elicitation.
 /// - notify: sends a notification to the calling session.
 /// - broadcast: sends a notification outside any request (empty context).
+/// - record: records its call (Hooks::record()).
 auto makeServer(const std::shared_ptr<Hooks> &hooks) -> std::shared_ptr<mcp::server::Server>
 {
   mcp::server::ServerConfiguration configuration;
   configuration.capabilities =
     mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+  configuration.runtime = hooks->serverRuntime;
   auto server = mcp::server::Server::create(std::move(configuration));
   const std::weak_ptr<mcp::server::Server> self = server;
 
@@ -520,21 +564,49 @@ auto makeServer(const std::shared_ptr<Hooks> &hooks) -> std::shared_ptr<mcp::ser
                          return mcp::server::CallToolResult::text("broadcast");
                        });
 
+  server->registerTool(makeToolDefinition(std::string(kRecordTool)),
+                       [hooks](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                       {
+                         hooks->record(std::string(kRecordTool));
+                         return mcp::server::CallToolResult::text("recorded");
+                       });
+
+  server->registerNotificationHandler(std::string(kCreatorNoteMethod),
+                                      [hooks](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &notification) -> void
+                                      {
+                                        hooks->creatorNotes.fetch_add(1);
+                                        hooks->record(notification.method);
+                                      });
+  server->registerNotificationHandler(std::string(kFollowerNoteMethod),
+                                      [hooks](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &notification) -> void
+                                      {
+                                        hooks->followerNotes.fetch_add(1);
+                                        hooks->record(notification.method);
+                                      });
+  server->registerNotificationHandler(
+    std::string(kLaterNoteMethod), [hooks](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &notification) -> void { hooks->record(notification.method); });
+
   return server;
 }
 
 /// The factory counts its calls; call number `blockedFactoryCall` waits for
-/// factoryRelease. Call 1 is the server start() validates (the runner's
-/// spare), which serves the first session or the stateless requests.
+/// factoryRelease. That call and the next `failingFactoryCalls - 1` throw
+/// instead of building a server. Call 1 is the server start() validates (the
+/// runner's spare), which serves the first session or the stateless requests.
 auto makeFactory(const std::shared_ptr<Hooks> &hooks) -> mcp::server::ServerFactory
 {
   return [hooks]() -> std::shared_ptr<mcp::server::Server>
   {
     const int call = ++hooks->factoryCalls;
-    if (call == hooks->blockedFactoryCall.load())
+    const int blocked = hooks->blockedFactoryCall.load();
+    if (call == blocked)
     {
       hooks->factoryEntered.open();
       static_cast<void>(hooks->factoryRelease.waitFor(kHandlerBackstop));
+    }
+    if (blocked > 0 && call >= blocked && call < blocked + hooks->failingFactoryCalls.load())
+    {
+      throw std::runtime_error("the factory refuses this server");
     }
     return makeServer(hooks);
   };
@@ -2148,6 +2220,93 @@ TEST_CASE("http runner: releasing the last runner handle inside its token verifi
 namespace
 {
 
+/// Holds, once armed, the next submission one thread makes to a GatedExecutor until the case
+/// lets it go: a thread that hands work to an executor stops at that point, with what it handed
+/// on before submitted and nothing after.
+class SubmissionGate
+{
+public:
+  /// Holds the next submission @p thread makes.
+  auto arm(std::thread::id thread) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    armedFor_ = thread;
+  }
+
+  /// Called before each submission: holds the armed thread's next one until release().
+  auto pass() -> void
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!armedFor_.has_value() || *armedFor_ != std::this_thread::get_id())
+    {
+      return;
+    }
+    armedFor_.reset();
+    holding_ = true;
+    changed_.notify_all();
+    static_cast<void>(changed_.wait_for(lock, kHandlerBackstop, [this]() -> bool { return released_; }));
+  }
+
+  /// Waits (at most @p limit) until the gate holds a submission.
+  [[nodiscard]] auto awaitHolding(std::chrono::milliseconds limit) -> bool
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return changed_.wait_for(lock, limit, [this]() -> bool { return holding_; });
+  }
+
+  auto release() -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      released_ = true;
+    }
+    changed_.notify_all();
+  }
+
+private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::optional<std::thread::id> armedFor_;
+  bool holding_ = false;
+  bool released_ = false;
+};
+
+/// The executor of an io_context that passes each submission through a SubmissionGate first.
+class GatedExecutor
+{
+public:
+  using Inner = decltype(boost::asio::require(std::declval<boost::asio::io_context::executor_type>(), boost::asio::execution::blocking.never));
+
+  GatedExecutor(boost::asio::io_context &context, std::shared_ptr<SubmissionGate> gate)
+    : inner_(boost::asio::require(context.get_executor(), boost::asio::execution::blocking.never))
+    , gate_(std::move(gate))
+  {
+  }
+
+  template<typename Function>
+  auto execute(Function &&function) const -> void
+  {
+    gate_->pass();
+    inner_.execute(std::forward<Function>(function));
+  }
+
+  [[nodiscard]] auto query(boost::asio::execution::context_t /*unused*/) const noexcept -> boost::asio::execution_context &
+  {
+    return boost::asio::query(inner_, boost::asio::execution::context);
+  }
+
+  static constexpr auto query(boost::asio::execution::blocking_t /*unused*/) noexcept -> boost::asio::execution::blocking_t { return boost::asio::execution::blocking.never; }
+
+  [[nodiscard]] auto require(boost::asio::execution::blocking_t::never_t /*unused*/) const noexcept -> GatedExecutor { return *this; }
+
+  friend auto operator==(const GatedExecutor &left, const GatedExecutor &right) noexcept -> bool { return left.inner_ == right.inner_ && left.gate_ == right.gate_; }
+  friend auto operator!=(const GatedExecutor &left, const GatedExecutor &right) noexcept -> bool { return !(left == right); }
+
+private:
+  Inner inner_;
+  std::shared_ptr<SubmissionGate> gate_;
+};
+
 /// The handler executor of a runner's runtime, driven by the case: a driver
 /// thread runs its handlers, and the case thread runs one itself while the
 /// driver is held.
@@ -2171,6 +2330,12 @@ public:
   auto operator=(DrivenHandlers &&) -> DrivenHandlers & = delete;
 
   [[nodiscard]] auto executor() -> boost::asio::any_io_executor { return context_.get_executor(); }
+
+  /// The executor, with each submission passed through @p gate first.
+  [[nodiscard]] auto gatedExecutor(std::shared_ptr<SubmissionGate> gate) -> boost::asio::any_io_executor { return GatedExecutor(context_, std::move(gate)); }
+
+  /// The thread that runs the handlers the case does not run itself.
+  [[nodiscard]] auto driverId() const -> std::thread::id { return driver_.get_id(); }
 
   /// Runs one handler on the calling thread; false when none was ready within @p limit.
   [[nodiscard]] auto runOne(std::chrono::milliseconds limit) -> bool { return context_.run_one_for(limit) != 0U; }
@@ -3467,7 +3632,7 @@ TEST_CASE("http runner: 20 runners created, started, used and destroyed on one r
 
   const SharedRuntimeHeld sharedRuntimeHeld;
   const std::shared_ptr<mcp::runtime::Runtime> runtime = makeBudgetRuntime();
-  const long before = cm_support::processThreadCount();
+  const long before = cm_support::processThreadCountOnceSettled();
 
   constexpr int kRunners = 20;
   std::vector<std::string> changes;
@@ -3502,7 +3667,7 @@ TEST_CASE("http runner: a started idle runner adds no thread to a running runtim
 
   const SharedRuntimeHeld sharedRuntimeHeld;
   const std::shared_ptr<mcp::runtime::Runtime> runtime = makeBudgetRuntime();
-  const long before = cm_support::processThreadCount();
+  const long before = cm_support::processThreadCountOnceSettled();
 
   const auto rig = std::make_shared<ClosingRig>();
   mcp::server::StreamableHttpServerRunner runner(makeClosingFactory(rig, runtime), makeClosingRunnerOptions(runtime));
@@ -3787,10 +3952,10 @@ TEST_CASE("http runner: an error reporter that stops the runner for a route hand
   CHECK(route.get().statusCode == 500);
 }
 
-// A server the runner publishes while its stop() is in progress gets the whole beginning of
-// that stop, as the servers of its snapshot do: a request handed to it is answered at once
-// instead of by deferredRequestTimeout.
-TEST_CASE("http runner: a stateless server published while stop() runs answers a request at once, and stop() does not wait for the deferred-request timeout", "[concurrency][gap]")
+// A stateless server the runner creates while its stop() is in progress gets the whole beginning
+// of that stop, as the servers of its snapshot do: a request that waited for it is answered at
+// once instead of by deferredRequestTimeout.
+TEST_CASE("http runner: a stateless server created while stop() runs answers a request at once, and stop() does not wait for the deferred-request timeout", "[concurrency][gap]")
 {
   const std::shared_ptr<mcp::runtime::Runtime> runtime = makeAppStopRuntime(2);
   const auto rig = std::make_shared<AppStopRig>();
@@ -3834,6 +3999,149 @@ TEST_CASE("http runner: a stateless server published while stop() runs answers a
   CHECK(statelessResponse.body.find("Server is shutting down.") != std::string::npos);
 }
 
+// A stop() of the runner made from inside the factory while it creates the stateless server ends
+// the run before the creation ends. The server that creation makes then is not published: it
+// goes through the beginning of that stop and stops, so after start() a stateless request is
+// served by a new server instead of being answered "Server is shutting down.".
+TEST_CASE("http runner: after a stop() made inside the factory that creates the stateless server and a start(), a stateless request is served by a new server",
+          "[concurrency][gap]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  const auto target = std::make_shared<std::atomic<mcp::server::StreamableHttpServerRunner *>>(nullptr);
+  mcp::server::ServerFactory factory = [hooks, target]() -> std::shared_ptr<mcp::server::Server>
+  {
+    if (++hooks->factoryCalls == 2)
+    {
+      target->load()->stop();
+    }
+    return makeServer(hooks);
+  };
+  mcp::server::StreamableHttpServerRunner runner(std::move(factory), makeRunnerOptions(/*requireSessionId=*/true));
+  target->store(&runner);
+  runner.start();
+  // The session takes the server start() built, so the stateless request calls the factory.
+  static_cast<void>(initializeSession(endpointUrl(runner)));
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  {
+    // The stop ends the run and with it the connection of this request.
+    Exchange creator(endpointUrl(runner), makeModernPost(50, "tools/call", std::string(kRecordTool)));
+    REQUIRE(creator.waitFor(kMustHappen));
+  }
+  REQUIRE(hooks->factoryCalls.load() == 2);
+  REQUIRE_FALSE(runner.isRunning());
+
+  runner.start();
+  const mcp_http::ServerResponse response = execute(endpointUrl(runner), makeModernPost(51, "tools/call", std::string(kRecordTool)));
+  INFO("the stateless request after the restart: " << describe(response));
+  CHECK(isSuccessFor(response, 51));
+  const std::vector<std::string> expected {std::string(kRecordTool)};
+  CHECK(hooks->recorded() == expected);
+  runner.stop();
+}
+
+// The same for the legacy single server (requireSessionId=false): a stop() of the runner made from
+// inside the factory while it creates that server ends the run before the creation ends. The
+// server that creation makes then is not published: it goes through the beginning of that stop
+// and stops, so after start() an initialize is served by a new server instead of being answered
+// "Server is shutting down.".
+TEST_CASE("http runner: after a stop() made inside the factory that creates the single server and a start(), an initialize is served by a new server", "[concurrency][gap]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  const auto target = std::make_shared<std::atomic<mcp::server::StreamableHttpServerRunner *>>(nullptr);
+  mcp::server::ServerFactory factory = [hooks, target]() -> std::shared_ptr<mcp::server::Server>
+  {
+    if (++hooks->factoryCalls == 2)
+    {
+      target->load()->stop();
+    }
+    return makeServer(hooks);
+  };
+  mcp::server::StreamableHttpServerRunner runner(std::move(factory), makeRunnerOptions(/*requireSessionId=*/false));
+  target->store(&runner);
+  runner.start();
+  // The stateless server takes the server start() built, so the initialize calls the factory.
+  REQUIRE(isSuccessFor(execute(endpointUrl(runner), makeModernPost(50, "tools/call", std::string(kRecordTool))), 50));
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  {
+    // The stop ends the run and with it the connection of this request.
+    Exchange creator(endpointUrl(runner), makePost(makeInitializeJson(51)));
+    REQUIRE(creator.waitFor(kMustHappen));
+  }
+  REQUIRE(hooks->factoryCalls.load() == 2);
+  REQUIRE_FALSE(runner.isRunning());
+
+  runner.start();
+  const std::string url = endpointUrl(runner);
+  const mcp_http::ServerResponse initialized = execute(url, makePost(makeInitializeJson(52)));
+  INFO("the initialize after the restart: " << describe(initialized));
+  CHECK(isSuccessFor(initialized, 52));
+  CHECK(execute(url, makePost(makeInitializedJson())).statusCode == kHttpAccepted);
+  CHECK(isSuccessFor(execute(url, makePost(makeToolCallJson(53, kRecordTool))), 53));
+  const std::vector<std::string> expected {std::string(kRecordTool), std::string(kRecordTool)};
+  CHECK(hooks->recorded() == expected);
+  runner.stop();
+}
+
+// The handler of the request that starts the creation of the stateless server stops the runner
+// while the creator still hands the new server the notifications deferred behind the creation.
+// The creator then keeps the server as stopping instead of publishing it, and stops it without
+// waiting for its router work: that work is the handler, whose stop() waits for the creator's
+// HTTP request to return. The deferred notifications give the handler's stop() the time to begin
+// before the creator is done with them.
+TEST_CASE("http runner: a stop() made by the handler of the request that creates the stateless server, before that server is published, returns", "[concurrency][gap]")
+{
+  static constexpr std::string_view kStopRunnerTool = "stop-runner";
+  static constexpr int kDeferredNotifications = 512;
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->blockedFactoryCall.store(2);
+  const auto target = std::make_shared<std::atomic<mcp::server::StreamableHttpServerRunner *>>(nullptr);
+  const auto stopEntered = std::make_shared<Gate>();
+  const auto stopReturned = std::make_shared<Gate>();
+  mcp::server::ServerFactory factory = [base = makeFactory(hooks), target, stopEntered, stopReturned]() -> std::shared_ptr<mcp::server::Server>
+  {
+    std::shared_ptr<mcp::server::Server> server = base();
+    server->registerTool(makeToolDefinition(std::string(kStopRunnerTool)),
+                         [target, stopEntered, stopReturned](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           stopEntered->open();
+                           target->load()->stop();
+                           stopReturned->open();
+                           return mcp::server::CallToolResult::text("stopped");
+                         });
+    return server;
+  };
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(/*requireSessionId=*/true);
+  // The handler's stop() returns once this deadline has answered the handler's own request.
+  options.transportOptions.http.deferredRequestTimeout = std::chrono::milliseconds {500};
+  mcp::server::StreamableHttpServerRunner runner(std::move(factory), std::move(options));
+  target->store(&runner);
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  // The session takes the server start() built, so the stateless request calls the factory.
+  static_cast<void>(initializeSession(url));
+
+  Exchange creator(url, makeModernPost(60, "tools/call", std::string(kStopRunnerTool)));
+  REQUIRE(hooks->factoryEntered.waitFor(kMustHappen));
+  {
+    const mcp_http::HttpClientRuntime client(makeClientOptions(url));
+    for (int sent = 0; sent < kDeferredNotifications; ++sent)
+    {
+      REQUIRE(client.execute(makeModernNotificationPost(kFollowerNoteMethod)).statusCode == kHttpAccepted);
+    }
+  }
+  hooks->factoryRelease.open();
+  REQUIRE(stopEntered->waitFor(kMustHappen));
+  if (!stopReturned->waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the stop() made by the handler of the request that creates the stateless server did not return");
+  }
+  REQUIRE(creator.waitFor(kMustHappen));
+  CHECK_FALSE(runner.isRunning());
+}
+
 TEST_CASE("http runner: start() from another thread while a stop() is in progress returns once that stop has ended the run, and the runner then serves", "[concurrency][gap]")
 {
   const std::shared_ptr<mcp::runtime::Runtime> runtime = makeAppStopRuntime(2);
@@ -3868,7 +4176,9 @@ TEST_CASE("http runner: start() from another thread while a stop() is in progres
       {
         startFailure = std::current_exception();
       }
-      stopDoneAtStartReturn.store(stopReturned.waitFor(std::chrono::milliseconds {0}));
+      // start() returns once the stop has ended the run; the stopping thread opens its gate a
+      // moment after its stop() has returned.
+      stopDoneAtStartReturn.store(stopReturned.waitFor(kMustHappen));
       startReturned.open();
     });
   const bool startReturnedWhileHeld = startReturned.waitFor(kEarlyReturnWindow);
@@ -4183,6 +4493,149 @@ TEST_CASE(
   CHECK_THROWS(held.get());
 }
 
+namespace
+{
+
+/// What the application's object that holds a runner's last handle does with the runner inside
+/// the delivery of the runtime's shutdown.
+enum class DeliveryCall : std::uint8_t
+{
+  kDestroy,
+  kStop,
+  kStart,
+};
+
+/// The application's object that holds the last handle of a runner, and what became of the call it
+/// makes on the runner inside the delivery of the runtime's shutdown.
+struct RunnerHolder
+{
+  std::unique_ptr<mcp::server::StreamableHttpServerRunner> runner;
+  Gate entered;
+  Gate returned;
+  std::atomic<bool> foundStopUnderWay {false};
+  std::atomic<UnrelatedCallOutcome> outcome {UnrelatedCallOutcome::kReturned};
+};
+
+}  // namespace
+
+// Runtime::shutdown() ends the outbound requests in flight on the thread that calls it, and runs
+// their completions there. Here such a completion belongs to the application's object that holds
+// the runner's last handle: it destroys, stops or starts the runner while another stop() of it is
+// in progress. That stop waits for a tool handler and, once it finds the runtime shut down, for
+// the shutdown, so the call made inside the shutdown must not wait for that stop.
+TEST_CASE(
+  "http runner: the destructor, stop() or start() called inside the runtime's shutdown while another stop() is in progress returns, and the other stop() and the shutdown "
+  "return",
+  "[concurrency][gap]")
+{
+  DeliveryCall call = DeliveryCall::kDestroy;
+  SECTION("the destructor") {}
+  SECTION("stop()")
+  {
+    call = DeliveryCall::kStop;
+  }
+  SECTION("start(), which throws std::runtime_error")
+  {
+    call = DeliveryCall::kStart;
+  }
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeAppStopRuntime(2);
+  const auto rig = std::make_shared<AppStopRig>();
+  const auto holder = std::make_shared<RunnerHolder>();
+  holder->runner = std::make_unique<mcp::server::StreamableHttpServerRunner>(makeAppStopFactory(rig, runtime), makeAppStopRunnerOptions(runtime, rig, kMustHappen));
+  mcp::server::StreamableHttpServerRunner *const target = holder->runner.get();
+  rig->runner.store(target);
+  target->start();
+  const ReleaseAppStopRig release(rig);
+  const std::string url = endpointUrl(*target);
+  const std::uint16_t port = target->localPort();
+  const std::string sessionId = initializeSession(url);
+  Exchange held(url, makePost(makeToolCallJson(2, kAppHeldTool), sessionId));
+  REQUIRE(AppStopRig::awaitCount(rig->heldEntered, 1));
+
+  // A request of a router on the runtime that nothing answers: the shutdown ends it and runs its
+  // completion on the thread inside shutdown().
+  mcp::jsonrpc::RouterOptions routerOptions;
+  routerOptions.runtime = runtime;
+  mcp::jsonrpc::Router router(routerOptions);
+  router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+  mcp::jsonrpc::Request unanswered;
+  unanswered.id = std::int64_t {60};
+  unanswered.method = "test/unanswered";
+  router.asyncSendRequest(mcp::jsonrpc::RequestContext {},
+                          std::move(unanswered),
+                          mcp::jsonrpc::OutboundRequestOptions {},
+                          mcp::detail::Completion<mcp::jsonrpc::Response>(
+                            [holder, rig, call](mcp::detail::Completion<mcp::jsonrpc::Response>::Result /*result*/) -> void
+                            {
+                              holder->entered.open();
+                              // The other stop() begins while this thread is inside the shutdown.
+                              holder->foundStopUnderWay.store(rig->awaitStopUnderWay());
+                              try
+                              {
+                                switch (call)
+                                {
+                                  case DeliveryCall::kDestroy:
+                                    holder->runner.reset();
+                                    break;
+                                  case DeliveryCall::kStop:
+                                    holder->runner->stop();
+                                    break;
+                                  case DeliveryCall::kStart:
+                                    holder->runner->start();
+                                    break;
+                                }
+                              }
+                              catch (const std::runtime_error &)
+                              {
+                                holder->outcome.store(UnrelatedCallOutcome::kRuntimeError);
+                              }
+                              catch (...)
+                              {
+                                holder->outcome.store(UnrelatedCallOutcome::kOtherError);
+                              }
+                              holder->returned.open();
+                            }));
+
+  Gate shutdownReturned;
+  std::thread shutdown(
+    [&runtime, &shutdownReturned]() -> void
+    {
+      runtime->shutdown();
+      shutdownReturned.open();
+    });
+  if (!holder->entered.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the runtime's shutdown did not run the completion of the request it ended");
+  }
+  // The stop() that ends the run waits for the tool handler.
+  Gate stopReturned;
+  std::thread stopper(
+    [target, &stopReturned]() -> void
+    {
+      target->stop();
+      stopReturned.open();
+    });
+  if (!holder->returned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the call on the runner inside the runtime's shutdown waited for the stop() in progress, which waits for that shutdown");
+  }
+  rig->heldRelease.open();
+  if (!stopReturned.waitFor(kMustHappen) || !shutdownReturned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the stop() in progress and the runtime's shutdown did not both return");
+  }
+  stopper.join();
+  shutdown.join();
+
+  CHECK(holder->foundStopUnderWay.load());
+  CHECK(holder->outcome.load() == (call == DeliveryCall::kStart ? UnrelatedCallOutcome::kRuntimeError : UnrelatedCallOutcome::kReturned));
+  CHECK(portRebindable(port));
+  // The connection of the tool call ends without an answer: nothing answers it any more.
+  REQUIRE(held.waitFor(kMustHappen));
+  CHECK_THROWS(held.get());
+}
+
 // A connection of a runtime that is shut down stays parked in the runtime's context, which
 // nothing runs any more. Once the runner is stopped and every handle released, the runtime goes,
 // and with its context the connection, and every descriptor they held is closed.
@@ -4244,4 +4697,646 @@ TEST_CASE("http runner: a runtime shut down while a connection is open goes, wit
   }
   CHECK(runtimeAlive.expired());
   CHECK(cm_support::descriptorsOpenedSince(*descriptorsBefore).empty());
+}
+
+// ---- Stateless creation: messages behind a creation in progress ---------------------
+
+namespace
+{
+
+/// The start of what the runner reports for a stateless notification it drops because the
+/// creation of the stateless server it waited for failed.
+constexpr std::string_view kDroppedNotificationReport = "A stateless notification deferred behind the stateless server's creation was dropped";
+
+/// A JSON-RPC error response for request @p id, whatever the HTTP status that carries it.
+auto isErrorFor(const mcp_http::ServerResponse &response, std::int64_t id) -> bool
+{
+  const std::optional<mcp::jsonrpc::Message> message = parseBody(response);
+  if (!message.has_value() || !std::holds_alternative<mcp::jsonrpc::ErrorResponse>(*message))
+  {
+    return false;
+  }
+  const std::optional<mcp::jsonrpc::RequestId> &errorId = std::get<mcp::jsonrpc::ErrorResponse>(*message).id;
+  return errorId.has_value() && *errorId == mcp::jsonrpc::RequestId {id};
+}
+
+/// How the creation of the stateless server that a notification started ends.
+enum class StatelessCreationOutcome : std::uint8_t
+{
+  kPublished,
+  kFails,
+  /// The creation fails, and so does the new one a later notification starts.
+  kFailsTwice,
+  kRunnerStops,
+};
+
+/// The error reports of a runner.
+class ReportLog
+{
+public:
+  auto add(std::string_view message) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    messages_.emplace_back(message);
+  }
+
+  [[nodiscard]] auto countStartingWith(std::string_view prefix) -> std::size_t
+  {
+    const std::scoped_lock lock(mutex_);
+    return static_cast<std::size_t>(std::count_if(messages_.begin(), messages_.end(), [prefix](const std::string &message) -> bool { return message.rfind(prefix, 0) == 0; }));
+  }
+
+private:
+  std::mutex mutex_;
+  std::vector<std::string> messages_;
+};
+
+/// The runtimes of a runner whose handlers the case drives: a runtime with two I/O threads and a
+/// blocking thread, and the runner's, adopted over its executors and the case's handler executor
+/// (through @p gate when given).
+struct DrivenRuntimes
+{
+  std::shared_ptr<mcp::runtime::Runtime> io;
+  std::shared_ptr<mcp::runtime::Runtime> runner;
+};
+
+auto makeDrivenRuntimes(DrivenHandlers &handlers, const std::shared_ptr<SubmissionGate> &gate) -> DrivenRuntimes
+{
+  mcp::runtime::RuntimeOptions ioOptions;
+  ioOptions.ioThreads = 2;
+  ioOptions.handlerThreads = 1;
+  ioOptions.blockingThreads = 1;
+  DrivenRuntimes runtimes;
+  runtimes.io = mcp::runtime::Runtime::create(ioOptions);
+  runtimes.runner = mcp::runtime::Runtime::adopt(runtimes.io->ioExecutor(), gate != nullptr ? handlers.gatedExecutor(gate) : handlers.executor(), runtimes.io->blockingExecutor());
+  return runtimes;
+}
+
+/// The options of a runner on @p runtime, whose handlers the case drives: its reports go to
+/// @p reports, and a request left in its deferral is answered 503 at its deadline, long after the
+/// case expects its answer.
+auto makeDrivenRunnerOptions(const std::shared_ptr<mcp::runtime::Runtime> &runtime, const std::shared_ptr<ReportLog> &reports) -> mcp::server::StreamableHttpServerRunnerOptions
+{
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(/*requireSessionId=*/true);
+  options.transportOptions.http.workerThreadCount = 0;
+  options.runtime = runtime;
+  options.transportOptions.http.deferredRequestTimeout = 2 * kMustHappen;
+  options.transportOptions.http.errorReporter = [reports](const mcp::sdk::ErrorEvent &event) -> void { reports->add(event.message()); };
+  return options;
+}
+
+/// Waits (at most kMustHappen) until the handlers given to @p handlers so far have run: the
+/// driver runs them in their order.
+auto awaitHandlersRun(DrivenHandlers &handlers) -> bool
+{
+  const auto drained = std::make_shared<std::promise<void>>();
+  const std::future<void> drainedSeen = drained->get_future();
+  boost::asio::post(handlers.executor(), [drained]() -> void { drained->set_value(); });
+  return drainedSeen.wait_for(kMustHappen) == std::future_status::ready;
+}
+
+/// Lets a SubmissionGate go when the case leaves, so a case that fails half way still lets the
+/// runner stop. Declare it after the runner.
+class ReleaseGateOnExit
+{
+public:
+  explicit ReleaseGateOnExit(std::shared_ptr<SubmissionGate> gate)
+    : gate_(std::move(gate))
+  {
+  }
+
+  ~ReleaseGateOnExit() { gate_->release(); }
+
+  ReleaseGateOnExit(const ReleaseGateOnExit &) = delete;
+  ReleaseGateOnExit(ReleaseGateOnExit &&) = delete;
+  auto operator=(const ReleaseGateOnExit &) -> ReleaseGateOnExit & = delete;
+  auto operator=(ReleaseGateOnExit &&) -> ReleaseGateOnExit & = delete;
+
+private:
+  std::shared_ptr<SubmissionGate> gate_;
+};
+
+}  // namespace
+
+// The first notification's handler creates the stateless server on the driver thread, which
+// waits in the user's factory. A thread of the case runs the handler of a second notification
+// meanwhile: it does not wait for the publication on that thread, the POST is answered 202 at
+// once, and the creator hands the notification to the server it publishes. When that creation
+// fails, it calls the factory once: the creator's POST is refused (400), the second notification
+// is reported and dropped, and a later notification starts a new creation, which publishes the
+// server or, failing as well, refuses that notification too. When the runner's stop begins during
+// the creation, one rule holds for both notifications: the creation hands neither to the server -
+// the creator's POST, still open, is refused (400), the second one, answered 202 already, is
+// dropped with the stop - and the stop does not wait for them.
+TEST_CASE("http runner: a stateless notification that comes while another one creates the stateless server returns its handler thread at once and reaches the published server",
+          "[concurrency][gap]")
+{
+  StatelessCreationOutcome outcome = StatelessCreationOutcome::kPublished;
+  SECTION("the creation publishes the server") {}
+  SECTION("the creation fails, and a later notification creates the server")
+  {
+    outcome = StatelessCreationOutcome::kFails;
+  }
+  SECTION("the creation fails, and so does the one a later notification starts")
+  {
+    outcome = StatelessCreationOutcome::kFailsTwice;
+  }
+  SECTION("the runner stops while the creation runs")
+  {
+    outcome = StatelessCreationOutcome::kRunnerStops;
+  }
+
+  DrivenHandlers handlers;
+  const DrivenRuntimes runtimes = makeDrivenRuntimes(handlers, nullptr);
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->blockedFactoryCall.store(2);
+  if (outcome == StatelessCreationOutcome::kFails)
+  {
+    hooks->failingFactoryCalls.store(1);
+  }
+  else if (outcome == StatelessCreationOutcome::kFailsTwice)
+  {
+    hooks->failingFactoryCalls.store(2);
+  }
+  const auto reports = std::make_shared<ReportLog>();
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeDrivenRunnerOptions(runtimes.runner, reports));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  const std::uint16_t port = runner.localPort();
+  // The session takes the server start() built: the stateless server is a factory call.
+  static_cast<void>(initializeSession(url));
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  Exchange creator(url, makeModernNotificationPost(kCreatorNoteMethod));
+  REQUIRE(hooks->factoryEntered.waitFor(kMustHappen));
+  Exchange follower(url, makeModernNotificationPost(kFollowerNoteMethod));
+  // While the driver waits in the factory only the case runs handlers: the next one is the
+  // second notification's.
+  std::future<bool> ran = std::async(std::launch::async, [&handlers]() -> bool { return handlers.runOne(kMustHappen); });
+  const bool returnedDuringCreation = ran.wait_for(kMustHappen) == std::future_status::ready;
+  const bool answeredDuringCreation = returnedDuringCreation && follower.waitFor(kMustHappen);
+  CHECK(returnedDuringCreation);
+  CHECK(answeredDuringCreation);
+
+  std::future<void> stopped;
+  bool acceptorClosed = false;
+  if (outcome == StatelessCreationOutcome::kRunnerStops)
+  {
+    // The stop waits for the creator's handler; once it closed the listener it has taken the
+    // notifications deferred behind the creation.
+    stopped = std::async(std::launch::async, [&runner]() -> void { runner.stop(); });
+    acceptorClosed = cm03Eventually([port]() -> bool { return portRebindable(port); });
+  }
+  hooks->factoryRelease.open();
+  REQUIRE(ran.wait_for(kMustHappen) == std::future_status::ready);
+  CHECK(ran.get());
+  REQUIRE(follower.waitFor(kMustHappen));
+  CHECK(follower.get().statusCode == kHttpAccepted);
+  REQUIRE(creator.waitFor(kMustHappen));
+  const mcp_http::ServerResponse creatorAnswer = creator.get();
+  INFO("the creator's notification: " << describe(creatorAnswer));
+
+  if (outcome == StatelessCreationOutcome::kRunnerStops)
+  {
+    if (stopped.wait_for(kMustHappen) != std::future_status::ready)
+    {
+      cm_support::failAndAbandon("the runner's stop() did not return once the creation ended");
+    }
+    CHECK(acceptorClosed);
+    CHECK(creatorAnswer.statusCode == kHttpBadRequest);
+    // Whatever the handler executor was given before the stop returned has run once this has.
+    REQUIRE(awaitHandlersRun(handlers));
+    CHECK(hooks->creatorNotes.load() == 0);
+    CHECK(hooks->followerNotes.load() == 0);
+    CHECK(hooks->factoryCalls.load() == 2);
+    CHECK(reports->countStartingWith(kDroppedNotificationReport) == 0U);
+    return;
+  }
+
+  if (outcome == StatelessCreationOutcome::kFails || outcome == StatelessCreationOutcome::kFailsTwice)
+  {
+    // The creation called the factory once and failed: the creator's POST was refused, the second
+    // notification is reported and dropped, and nothing reaches a server.
+    CHECK(creatorAnswer.statusCode == kHttpBadRequest);
+    CHECK(hooks->factoryCalls.load() == 2);
+    CHECK(cm03Eventually([&reports]() -> bool { return reports->countStartingWith(kDroppedNotificationReport) == 1U; }));
+    REQUIRE(awaitHandlersRun(handlers));
+    CHECK(hooks->creatorNotes.load() == 0);
+    CHECK(hooks->followerNotes.load() == 0);
+
+    // The reservation is free again: a later notification starts a new creation.
+    Exchange later(url, makeModernNotificationPost(kLaterNoteMethod));
+    REQUIRE(later.waitFor(kMustHappen));
+    const mcp_http::ServerResponse laterAnswer = later.get();
+    INFO("the later notification: " << describe(laterAnswer));
+    CHECK(hooks->factoryCalls.load() == 3);
+    if (outcome == StatelessCreationOutcome::kFails)
+    {
+      CHECK(laterAnswer.statusCode == kHttpAccepted);
+      const std::vector<std::string> expected {std::string(kLaterNoteMethod)};
+      CHECK(cm03Eventually([&hooks, &expected]() -> bool { return hooks->recorded() == expected; }));
+    }
+    else
+    {
+      CHECK(laterAnswer.statusCode == kHttpBadRequest);
+      REQUIRE(awaitHandlersRun(handlers));
+      CHECK(hooks->recorded().empty());
+    }
+    CHECK(reports->countStartingWith(kDroppedNotificationReport) == 1U);
+    runner.stop();
+    return;
+  }
+
+  CHECK(cm03Eventually([&hooks]() -> bool { return hooks->followerNotes.load() == 1; }));
+  CHECK(reports->countStartingWith(kDroppedNotificationReport) == 0U);
+  CHECK(creatorAnswer.statusCode == kHttpAccepted);
+  CHECK(hooks->factoryCalls.load() == 2);
+  CHECK(cm03Eventually([&hooks]() -> bool { return hooks->creatorNotes.load() == 1; }));
+  runner.stop();
+}
+
+// The messages deferred behind the creation of the stateless server reach it in the order they
+// came, after the notification that started the creation, which came first: the servers run
+// their handlers on the handler executor the case drives, so the order the creator hands them on
+// in is the order their handlers run in.
+TEST_CASE("http runner: requests and notifications deferred behind the stateless server's creation reach the server in the order they came, after the message that started it",
+          "[concurrency][gap]")
+{
+  DrivenHandlers handlers;
+  const DrivenRuntimes runtimes = makeDrivenRuntimes(handlers, nullptr);
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->blockedFactoryCall.store(2);
+  hooks->serverRuntime = runtimes.runner;
+  const auto reports = std::make_shared<ReportLog>();
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeDrivenRunnerOptions(runtimes.runner, reports));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  static_cast<void>(initializeSession(url));
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  Exchange creator(url, makeModernNotificationPost(kCreatorNoteMethod));
+  REQUIRE(hooks->factoryEntered.waitFor(kMustHappen));
+  // While the driver waits in the factory only the case runs handlers: each POST's handler runs
+  // here and defers its message behind the creation.
+  Exchange first(url, makeModernNotificationPost(kFollowerNoteMethod));
+  REQUIRE(handlers.runOne(kMustHappen));
+  REQUIRE(first.waitFor(kMustHappen));
+  CHECK(first.get().statusCode == kHttpAccepted);
+  Exchange request(url, makeModernPost(30, "tools/call", std::string(kRecordTool)));
+  REQUIRE(handlers.runOne(kMustHappen));
+  Exchange later(url, makeModernNotificationPost(kLaterNoteMethod));
+  REQUIRE(handlers.runOne(kMustHappen));
+  REQUIRE(later.waitFor(kMustHappen));
+  CHECK(later.get().statusCode == kHttpAccepted);
+  CHECK_FALSE(request.waitFor(std::chrono::milliseconds {0}));
+
+  hooks->factoryRelease.open();
+  REQUIRE(creator.waitFor(kMustHappen));
+  CHECK(creator.get().statusCode == kHttpAccepted);
+  REQUIRE(request.waitFor(kMustHappen));
+  CHECK(isSuccessFor(request.get(), 30));
+  CHECK(cm03Eventually([&hooks]() -> bool { return hooks->recorded().size() == 4U; }));
+  const std::vector<std::string> expected {std::string(kCreatorNoteMethod), std::string(kFollowerNoteMethod), std::string(kRecordTool), std::string(kLaterNoteMethod)};
+  CHECK(hooks->recorded() == expected);
+  runner.stop();
+}
+
+// A notification sent once the 202 of another one deferred behind the creation arrived reaches
+// the server after it, also when it arrives while the creator hands the deferred messages on:
+// the server is published only once none is deferred any more, so the later notification is
+// deferred behind the earlier one instead of overtaking it. The case holds the creator at its
+// first hand-on.
+TEST_CASE(
+  "http runner: a stateless notification sent after the 202 of one deferred behind the stateless server's creation reaches the server after it, also while the creator hands the "
+  "deferred ones on",
+  "[concurrency][gap]")
+{
+  DrivenHandlers handlers;
+  const auto gate = std::make_shared<SubmissionGate>();
+  const DrivenRuntimes runtimes = makeDrivenRuntimes(handlers, gate);
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->blockedFactoryCall.store(2);
+  const auto reports = std::make_shared<ReportLog>();
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeDrivenRunnerOptions(runtimes.runner, reports));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const ReleaseGateOnExit releaseGate(gate);
+  const std::string url = endpointUrl(runner);
+  static_cast<void>(initializeSession(url));
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  Exchange creator(url, makeModernNotificationPost(kCreatorNoteMethod));
+  REQUIRE(hooks->factoryEntered.waitFor(kMustHappen));
+  Exchange first(url, makeModernNotificationPost(kFollowerNoteMethod));
+  REQUIRE(handlers.runOne(kMustHappen));
+  REQUIRE(first.waitFor(kMustHappen));
+  CHECK(first.get().statusCode == kHttpAccepted);
+
+  // The creator, on the driver thread, stops at the first message it hands to the server.
+  gate->arm(handlers.driverId());
+  hooks->factoryRelease.open();
+  REQUIRE(gate->awaitHolding(kMustHappen));
+  Exchange later(url, makeModernNotificationPost(kLaterNoteMethod));
+  REQUIRE(handlers.runOne(kMustHappen));
+  REQUIRE(later.waitFor(kMustHappen));
+  CHECK(later.get().statusCode == kHttpAccepted);
+  gate->release();
+
+  REQUIRE(creator.waitFor(kMustHappen));
+  CHECK(creator.get().statusCode == kHttpAccepted);
+  CHECK(cm03Eventually([&hooks]() -> bool { return hooks->recorded().size() == 3U; }));
+  const std::vector<std::string> expected {std::string(kCreatorNoteMethod), std::string(kFollowerNoteMethod), std::string(kLaterNoteMethod)};
+  CHECK(hooks->recorded() == expected);
+  runner.stop();
+}
+
+namespace
+{
+
+/// Creations of the stateless server that fail in a row in the nesting case.
+constexpr int kFailedCreations = 16;
+/// How far apart on the creator's stack the factory calls of the nesting case may be: a creation
+/// made from a loop calls the factory at one depth, a nested one deeper by the frames of a
+/// creation each time.
+constexpr std::uintptr_t kFactoryFrameSpread = 1024U;
+
+/// The address of the caller's frame: how deep the stack of its thread is.
+auto frameAddress() -> std::uintptr_t
+{
+#if defined(_MSC_VER)
+  return reinterpret_cast<std::uintptr_t>(_AddressOfReturnAddress());  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+#else
+  return reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+#endif
+}
+
+/// The failing factory calls of the nesting case: each records the depth of its frame and its
+/// thread, waits until the case lets it go, and throws.
+class FailingFactoryCalls
+{
+public:
+  /// Records a call; its number, from 1.
+  auto enter(std::uintptr_t frame) -> int
+  {
+    const std::scoped_lock lock(mutex_);
+    frames_.push_back(frame);
+    threads_.push_back(std::this_thread::get_id());
+    changed_.notify_all();
+    return static_cast<int>(frames_.size());
+  }
+
+  [[nodiscard]] auto awaitEntered(int call) -> bool
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return changed_.wait_for(lock, kMustHappen, [this, call]() -> bool { return static_cast<int>(frames_.size()) >= call; });
+  }
+
+  auto release(int call) -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      released_ = std::max(released_, call);
+    }
+    changed_.notify_all();
+  }
+
+  auto awaitReleased(int call) -> void
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    static_cast<void>(changed_.wait_for(lock, kHandlerBackstop, [this, call]() -> bool { return released_ >= call; }));
+  }
+
+  /// How far apart the deepest and the shallowest call were.
+  [[nodiscard]] auto frameSpread() -> std::uintptr_t
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto [lowest, highest] = std::minmax_element(frames_.begin(), frames_.end());
+    return frames_.empty() ? 0U : *highest - *lowest;
+  }
+
+  [[nodiscard]] auto onOneThread() -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    return std::all_of(threads_.begin(), threads_.end(), [this](const std::thread::id thread) -> bool { return thread == threads_.front(); });
+  }
+
+private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::vector<std::uintptr_t> frames_;
+  std::vector<std::thread::id> threads_;
+  int released_ = 0;
+};
+
+/// Lets every failing factory call go when the case leaves. Declare it after the runner.
+class ReleaseFactoryCallsOnExit
+{
+public:
+  explicit ReleaseFactoryCallsOnExit(std::shared_ptr<FailingFactoryCalls> calls)
+    : calls_(std::move(calls))
+  {
+  }
+
+  ~ReleaseFactoryCallsOnExit() { calls_->release(std::numeric_limits<int>::max()); }
+
+  ReleaseFactoryCallsOnExit(const ReleaseFactoryCallsOnExit &) = delete;
+  ReleaseFactoryCallsOnExit(ReleaseFactoryCallsOnExit &&) = delete;
+  auto operator=(const ReleaseFactoryCallsOnExit &) -> ReleaseFactoryCallsOnExit & = delete;
+  auto operator=(ReleaseFactoryCallsOnExit &&) -> ReleaseFactoryCallsOnExit & = delete;
+
+private:
+  std::shared_ptr<FailingFactoryCalls> calls_;
+};
+
+}  // namespace
+
+// Creations of the stateless server that fail in a row are each started by a message that comes
+// after the one before has failed, on the thread that runs that message's handler, and each
+// calls the factory once: a notification arrives during each creation, and is reported and
+// dropped with it, but no creation is made for it. The factory is called at one depth of that
+// thread's stack however many fail in a row, and each creator's POST is refused before the next
+// factory call.
+TEST_CASE("http runner: creations of the stateless server that fail in a row each call the factory once and do not nest on the creator's stack", "[concurrency][gap]")
+{
+  DrivenHandlers handlers;
+  const DrivenRuntimes runtimes = makeDrivenRuntimes(handlers, nullptr);
+  const auto hooks = std::make_shared<Hooks>();
+  const auto calls = std::make_shared<FailingFactoryCalls>();
+  mcp::server::ServerFactory factory = [hooks, calls]() -> std::shared_ptr<mcp::server::Server>
+  {
+    if (++hooks->factoryCalls == 1)
+    {
+      return makeServer(hooks);
+    }
+    calls->awaitReleased(calls->enter(frameAddress()));
+    throw std::runtime_error("the stateless server cannot be built");
+  };
+  const auto reports = std::make_shared<ReportLog>();
+  mcp::server::StreamableHttpServerRunner runner(std::move(factory), makeDrivenRunnerOptions(runtimes.runner, reports));
+  runner.start();
+  const ReleaseFactoryCallsOnExit release(calls);
+  const std::string url = endpointUrl(runner);
+  static_cast<void>(initializeSession(url));
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  for (int call = 1; call <= kFailedCreations; ++call)
+  {
+    // The driver runs the creator's handler, which waits in the factory. Meanwhile only the case
+    // runs handlers: a notification is deferred behind the creation.
+    Exchange creator(url, makeModernNotificationPost(kCreatorNoteMethod));
+    REQUIRE(calls->awaitEntered(call));
+    Exchange follower(url, makeModernNotificationPost(kFollowerNoteMethod));
+    REQUIRE(handlers.runOne(kMustHappen));
+    REQUIRE(follower.waitFor(kMustHappen));
+    REQUIRE(follower.get().statusCode == kHttpAccepted);
+    calls->release(call);
+
+    REQUIRE(creator.waitFor(kMustHappen));
+    CHECK(creator.get().statusCode == kHttpBadRequest);
+    CHECK(hooks->factoryCalls.load() == call + 1);
+  }
+
+  CHECK(cm03Eventually([&reports]() -> bool { return reports->countStartingWith(kDroppedNotificationReport) == static_cast<std::size_t>(kFailedCreations); }));
+  CHECK(calls->onOneThread());
+  INFO("the factory calls lay " << calls->frameSpread() << " bytes apart on the creator's stack");
+  CHECK(calls->frameSpread() < kFactoryFrameSpread);
+  runner.stop();
+}
+
+// The reviewer's failing-traffic case, made deterministic: a creation of the stateless server that
+// fails calls the factory once, however many messages wait behind it. The request that started it
+// is answered with the error before any other factory call, each notification deferred behind it
+// is reported once and dropped, and the request deferred behind it gets the error through its
+// deferral - once, also when its own deadline answered it 503 first. Nothing reaches a server, and
+// the next message that comes starts a new creation.
+TEST_CASE(
+  "http runner: a failed creation of the stateless server calls the factory once, answers the request that started it at once and settles every message deferred behind it "
+  "once",
+  "[concurrency][gap]")
+{
+  static constexpr int kDeferredNotifications = 8;
+  static constexpr std::uint16_t kHttpServiceUnavailable = 503;
+  bool deadlineFirst = false;
+  SECTION("the deferred request still waits when the creation fails") {}
+  SECTION("the deferred request's deadline answered it 503 before the creation failed")
+  {
+    deadlineFirst = true;
+  }
+
+  DrivenHandlers handlers;
+  const DrivenRuntimes runtimes = makeDrivenRuntimes(handlers, nullptr);
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->blockedFactoryCall.store(2);
+  hooks->failingFactoryCalls.store(1);
+  const auto reports = std::make_shared<ReportLog>();
+  mcp::server::StreamableHttpServerRunnerOptions options = makeDrivenRunnerOptions(runtimes.runner, reports);
+  if (deadlineFirst)
+  {
+    options.transportOptions.http.deferredRequestTimeout = std::chrono::milliseconds {300};
+  }
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), std::move(options));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  // The session takes the server start() built: the stateless server is a factory call.
+  static_cast<void>(initializeSession(url));
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  // The request that starts the creation: its handler waits in the factory on the driver thread.
+  Exchange creator(url, makeModernPost(40, "tools/call", std::string(kRecordTool)));
+  REQUIRE(hooks->factoryEntered.waitFor(kMustHappen));
+  // Meanwhile only the case runs handlers: each POST's handler defers its message behind the
+  // creation.
+  for (int sent = 0; sent < kDeferredNotifications; ++sent)
+  {
+    Exchange notification(url, makeModernNotificationPost(kFollowerNoteMethod));
+    REQUIRE(handlers.runOne(kMustHappen));
+    REQUIRE(notification.waitFor(kMustHappen));
+    REQUIRE(notification.get().statusCode == kHttpAccepted);
+  }
+  Exchange deferred(url, makeModernPost(41, "tools/call", std::string(kRecordTool)));
+  REQUIRE(handlers.runOne(kMustHappen));
+  if (deadlineFirst)
+  {
+    REQUIRE(deferred.waitFor(kMustHappen));
+    CHECK(deferred.get().statusCode == kHttpServiceUnavailable);
+  }
+  else
+  {
+    CHECK_FALSE(deferred.waitFor(std::chrono::milliseconds {0}));
+  }
+  REQUIRE(hooks->factoryCalls.load() == 2);
+
+  hooks->factoryRelease.open();
+  REQUIRE(creator.waitFor(kMustHappen));
+  // No other factory call came before the creator's answer.
+  CHECK(hooks->factoryCalls.load() == 2);
+  const mcp_http::ServerResponse creatorAnswer = creator.get();
+  INFO("the request that started the creation: " << describe(creatorAnswer));
+  CHECK(isErrorFor(creatorAnswer, 40));
+  if (!deadlineFirst)
+  {
+    REQUIRE(deferred.waitFor(kMustHappen));
+    const mcp_http::ServerResponse deferredAnswer = deferred.get();
+    INFO("the deferred request: " << describe(deferredAnswer));
+    CHECK(isErrorFor(deferredAnswer, 41));
+  }
+  CHECK(cm03Eventually([&reports]() -> bool { return reports->countStartingWith(kDroppedNotificationReport) == static_cast<std::size_t>(kDeferredNotifications); }));
+  REQUIRE(awaitHandlersRun(handlers));
+  CHECK(hooks->followerNotes.load() == 0);
+  CHECK(hooks->recorded().empty());
+
+  // The reservation is free: the next message starts a new creation, which publishes the server.
+  Exchange later(url, makeModernNotificationPost(kLaterNoteMethod));
+  REQUIRE(later.waitFor(kMustHappen));
+  CHECK(later.get().statusCode == kHttpAccepted);
+  CHECK(hooks->factoryCalls.load() == 3);
+  const std::vector<std::string> expected {std::string(kLaterNoteMethod)};
+  CHECK(cm03Eventually([&hooks, &expected]() -> bool { return hooks->recorded() == expected; }));
+  CHECK(reports->countStartingWith(kDroppedNotificationReport) == static_cast<std::size_t>(kDeferredNotifications));
+  runner.stop();
+}
+
+// While the user's factory builds the stateless server, the stateless notifications deferred
+// behind that creation are bounded: the runner defers at most 1024, answered 202, and refuses
+// the next one (400) as it refuses a notification it cannot route. Once the server is published
+// the deferred ones reach it, and later notifications are accepted again.
+TEST_CASE("http runner: stateless notifications deferred behind the stateless server's creation are bounded and the one past the bound is refused", "[concurrency][gap]")
+{
+  static constexpr int kDeferredBound = 1024;
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->blockedFactoryCall.store(2);
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(/*requireSessionId=*/true));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  static_cast<void>(initializeSession(url));
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  Exchange creator(url, makeModernNotificationPost(kCreatorNoteMethod));
+  REQUIRE(hooks->factoryEntered.waitFor(kMustHappen));
+  const mcp_http::HttpClientRuntime client(makeClientOptions(url));
+  int accepted = 0;
+  for (int sent = 0; sent < kDeferredBound; ++sent)
+  {
+    if (client.execute(makeModernNotificationPost(kFollowerNoteMethod)).statusCode == kHttpAccepted)
+    {
+      ++accepted;
+    }
+  }
+  CHECK(accepted == kDeferredBound);
+  const mcp_http::ServerResponse refused = client.execute(makeModernNotificationPost(kFollowerNoteMethod));
+  INFO("the notification past the bound: " << describe(refused));
+  CHECK(refused.statusCode == kHttpBadRequest);
+  CHECK(hooks->followerNotes.load() == 0);
+
+  hooks->factoryRelease.open();
+  REQUIRE(creator.waitFor(kMustHappen));
+  CHECK(creator.get().statusCode == kHttpAccepted);
+  CHECK(cm03Eventually([&hooks]() -> bool { return hooks->followerNotes.load() == kDeferredBound && hooks->creatorNotes.load() == 1; }));
+  CHECK(client.execute(makeModernNotificationPost(kFollowerNoteMethod)).statusCode == kHttpAccepted);
+  CHECK(cm03Eventually([&hooks]() -> bool { return hooks->followerNotes.load() == kDeferredBound + 1; }));
+  runner.stop();
 }

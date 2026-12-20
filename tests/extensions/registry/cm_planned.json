@@ -76,11 +76,11 @@
     {"id": "CM-N-233", "polarity": "negative", "rows": ["CM-03"], "lane": "L1", "test": "mcp_sdk_test_stdio_model", "case": "stdio: the reader thread never runs a handler", "not_applicable": {"L1-unit-windows": "the scripted child is a POSIX shell script"}},
 
     {"id": "CM-N-251", "polarity": "negative", "rows": ["CM-16"], "lane": "L1", "test": "mcp_sdk_test_concurrency_concurrent_routing", "case": "compatibility: a legacy RequestHandler whose future is pending occupies no I/O thread"},
-    {"id": "CM-P-252", "polarity": "positive", "rows": ["CM-01", "CM-02", "CM-04", "CM-05", "CM-18"], "lane": "L7", "state": "planned", "test": "check_concurrency_policy", "case": "policy: the record of the final commit equals the target allow-list"},
-    {"id": "CM-N-253", "polarity": "negative", "rows": ["CM-18"], "lane": "L7", "state": "planned", "test": "check_concurrency_policy", "case": "policy: no allow-list entry was added or raised without owner approval since T0"},
-    {"id": "CM-N-255", "polarity": "negative", "rows": ["CM-05"], "lane": "L7", "state": "planned", "test": "check_concurrency_policy", "case": "policy: no deferred callable captures raw this outside the listed immediate lambdas"},
-    {"id": "CM-P-256", "polarity": "positive", "rows": ["CM-07"], "lane": "L8", "state": "planned", "test": "concurrency-soak", "case": "soak: ctest -L concurrency repeated 200 times under ThreadSanitizer"},
-    {"id": "CM-P-901", "polarity": "positive", "rows": ["CM-17"], "lane": "L9", "state": "planned", "test": "mcp_sdk_bench_roundtrip", "case": "benchmark: throughput and median latency at 64 concurrent requests are within 10 % of the T0 baseline"},
-    {"id": "CM-N-902", "polarity": "negative", "rows": ["CM-17"], "lane": "L9", "state": "planned", "test": "mcp_sdk_bench_roundtrip", "case": "benchmark: no scenario reports a failed request or a background error"}
+    {"id": "CM-P-252", "polarity": "positive", "rows": ["CM-01", "CM-02", "CM-04", "CM-05", "CM-18"], "lane": "L7", "test": "policy:record-equals-target", "case": "policy: the record of the final commit equals the target allow-list"},
+    {"id": "CM-N-253", "polarity": "negative", "rows": ["CM-18"], "lane": "L7", "test": "policy:no-unapproved-entry", "case": "policy: no allow-list entry was added or raised without owner approval since T0"},
+    {"id": "CM-N-255", "polarity": "negative", "rows": ["CM-05"], "lane": "L7", "test": "policy:this-capture-listed", "case": "policy: no deferred callable captures raw this outside the listed immediate lambdas"},
+    {"id": "CM-P-256", "polarity": "positive", "rows": ["CM-07"], "lane": "L8", "lane_kind": "milestone", "test": "soak:concurrency", "case": "soak: every test the soak runs carries the concurrency label and passes 200 runs in a row under ThreadSanitizer"},
+    {"id": "CM-P-901", "polarity": "positive", "rows": ["CM-17"], "lane": "L9", "lane_kind": "milestone", "test": "bench:within-threshold", "case": "benchmark: throughput and median latency at 64 concurrent requests are within 10 % of the T0 baseline"},
+    {"id": "CM-N-902", "polarity": "negative", "rows": ["CM-17"], "lane": "L9", "lane_kind": "milestone", "test": "bench:no-failure", "case": "benchmark: no scenario reports a failed request or a background error"}
   ]
 }

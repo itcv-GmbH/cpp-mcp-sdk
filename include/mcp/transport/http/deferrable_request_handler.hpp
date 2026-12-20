@@ -22,7 +22,9 @@ using HttpResponseContinuation = std::function<ServerResponse()>;
 /// connection. Only the first call counts: a later call, and a call for a
 /// request that was answered at once, has timed out
 /// (HttpServerOptions::deferredRequestTimeout) or whose connection or runtime
-/// is gone, is ignored, and its continuation is destroyed unrun.
+/// is gone or shut down, is ignored, and its continuation is destroyed unrun.
+/// A continuation still queued when the runtime shuts down is destroyed,
+/// unrun, on the thread that shuts the runtime down.
 using HttpResumeFunction = std::function<void(HttpResponseContinuation)>;
 
 /// Request handler that may answer later (HttpServerRuntime::setDeferrableRequestHandler).

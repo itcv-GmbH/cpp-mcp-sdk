@@ -301,6 +301,8 @@ class CheckTests(PolicyTestBase):
             (json.dumps({"entries": [entry("src/a.cpp", "mutex", 1, removed_by="later")]}), '"removed_by" must be'),
             (json.dumps({"entries": [entry("src/a.cpp", "mutex", 1, approved_by="")]}), '"approved_by" must be a non-empty string'),
             (json.dumps({"entries": [entry("src/a.cpp", "mutex", 1, note="x")]}), "unknown keys ['note']"),
+            (json.dumps({"entries": [entry("src/a.cpp", "mutex", 1, moved_from="src/a.cpp")]}), '"moved_from" must be a relative src/'),
+            (json.dumps({"entries": [entry("src/a.cpp", "mutex", 1, moved_from="include/a.hpp")]}), '"moved_from" must be a relative src/'),
             (json.dumps({"entries": [entry("src/a.cpp", "mutex", 1), entry("src/a.cpp", "mutex", 1)]}), "duplicate entry"),
             (json.dumps({"entries": [entry("src/b.cpp", "mutex", 1), entry("src/a.cpp", "mutex", 1)]}), "not sorted by file then pattern"),
         ]
@@ -326,7 +328,7 @@ class GenerateTests(PolicyTestBase):
         self.repo.write("src/gone_from_tree.cpp", "int x;\n")
         self.repo.write_allowlist(
             [
-                entry("src/client/a.cpp", "mutex", 5, justification="guards the queue", removed_by="RT", approved_by="owner 2026-12-06"),
+                entry("src/client/a.cpp", "mutex", 5, justification="guards the queue", removed_by="RT", approved_by="owner 2026-12-06", moved_from="src/client/b.cpp"),
                 entry("src/gone_from_tree.cpp", "thread", 1),
             ]
         )
@@ -336,7 +338,7 @@ class GenerateTests(PolicyTestBase):
         self.assertEqual(
             self.repo.read_allowlist(),
             [
-                entry("src/client/a.cpp", "mutex", 2, justification="guards the queue", removed_by="RT", approved_by="owner 2026-12-06"),
+                entry("src/client/a.cpp", "mutex", 2, justification="guards the queue", removed_by="RT", approved_by="owner 2026-12-06", moved_from="src/client/b.cpp"),
                 entry("src/jsonrpc/router.cpp", "thread_pool", 1, removed_by="RTR"),
             ],
         )
@@ -438,6 +440,164 @@ class AgainstTests(PolicyTestBase):
     def test_against_needs_check_mode(self):
         with self.assertRaises(SystemExit) as raised, redirect_stdout(io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
             main(["--root", str(self.repo.root), "--list", "--against", str(self.old)])
+        self.assertEqual(raised.exception.code, 2)
+
+
+class MoveTests(PolicyTestBase):
+    """An entry new against OLD needs no approval when its sites moved from an entry of OLD (moved_from)."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = self.repo.write_allowlist([entry("src/old.cpp", "mutex", 1)], rel="old.json")
+
+    def against(self, entries):
+        self.repo.write_allowlist(entries)
+        return self.repo.run("--against", str(self.old))
+
+    def test_a_move_that_keeps_the_count_passes_without_approval(self):
+        self.repo.write("src/new.cpp", "std::mutex m;\n")
+        code, lines = self.against([entry("src/new.cpp", "mutex", 1, moved_from="src/old.cpp")])
+        self.assertEqual((code, lines[0][:3]), (0, "OK:"))
+
+    def test_a_move_that_raises_the_count_needs_approval(self):
+        self.repo.write("src/new.cpp", "std::mutex m;\nstd::mutex n;\n")
+        code, lines = self.against([entry("src/new.cpp", "mutex", 2, moved_from="src/old.cpp")])
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            lines,
+            [
+                'src/new.cpp: mutex: entry is new against old.json and moved from src/old.cpp, but what moved from there and the 0 '
+                'still allowed there exceed its 1 in old.json; it has no "approved_by" owner approval'
+            ],
+        )
+        code, _ = self.against([entry("src/new.cpp", "mutex", 2, moved_from="src/old.cpp", approved_by="owner, MR !20")])
+        self.assertEqual(code, 0)
+
+    def test_a_move_whose_source_keeps_its_full_count_needs_approval(self):
+        self.repo.write("src/old.cpp", "std::mutex m;\n")
+        self.repo.write("src/new.cpp", "std::mutex m;\n")
+        code, lines = self.against([entry("src/new.cpp", "mutex", 1, moved_from="src/old.cpp"), entry("src/old.cpp", "mutex", 1)])
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            lines,
+            [
+                'src/new.cpp: mutex: entry is new against old.json and moved from src/old.cpp, but what moved from there and the 1 '
+                'still allowed there exceed its 1 in old.json; it has no "approved_by" owner approval'
+            ],
+        )
+
+    def test_a_move_from_an_entry_old_does_not_have_needs_approval(self):
+        self.old = self.repo.write_allowlist([entry("src/old.cpp", "thread", 1)], rel="old.json")
+        self.repo.write("src/new.cpp", "std::mutex m;\n")
+        code, lines = self.against([entry("src/new.cpp", "mutex", 1, moved_from="src/old.cpp")])
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            lines,
+            [
+                'src/new.cpp: mutex: entry is new against old.json, which has no mutex entry for its "moved_from" src/old.cpp, '
+                'and has no "approved_by" owner approval'
+            ],
+        )
+
+    def test_moves_from_one_source_are_counted_together(self):
+        self.repo.write("src/first.cpp", "std::mutex m;\n")
+        self.repo.write("src/second.cpp", "std::mutex m;\n")
+        code, lines = self.against([entry("src/first.cpp", "mutex", 1, moved_from="src/old.cpp"), entry("src/second.cpp", "mutex", 1, moved_from="src/old.cpp")])
+        self.assertEqual(code, 1)
+        self.assertEqual([line.split(":")[0] for line in lines], ["src/first.cpp", "src/second.cpp"])
+
+    def test_a_partial_move_passes_when_both_counts_fit_the_old_one(self):
+        self.old = self.repo.write_allowlist([entry("src/old.cpp", "mutex", 3)], rel="old.json")
+        self.repo.write("src/old.cpp", "std::mutex m;\n")
+        self.repo.write("src/new.cpp", "std::mutex m;\nstd::mutex n;\n")
+        code, _ = self.against([entry("src/new.cpp", "mutex", 2, moved_from="src/old.cpp"), entry("src/old.cpp", "mutex", 1)])
+        self.assertEqual(code, 0)
+
+
+class RecordTests(PolicyTestBase):
+    """--record: the policy record with the named checks that the L7 lane's evidence record resolves."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo.write("src/a.cpp", "std::mutex m;\nauto f = [this]() {};\n")
+        self.target = self.repo.root / "out" / "policy.json"
+        self.kept = [entry("src/a.cpp", "mutex", 1, removed_by="keep"), entry("src/a.cpp", "this_capture", 1, removed_by="keep")]
+
+    def record(self, *args):
+        code, lines = self.repo.run("--record", str(self.target), *args)
+        return code, lines, json.loads(self.target.read_text(encoding="utf-8"))
+
+    def results(self, record):
+        return {name: check["result"] for name, check in record["checks"].items()}
+
+    def test_a_tree_that_equals_its_kept_allowlist_passes(self):
+        self.repo.write_allowlist(self.kept)
+        code, lines, record = self.record()
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[0], "wrote the policy record out/policy.json: record-equals-target pass, this-capture-listed pass")
+        self.assertEqual(record["checks"], {"record-equals-target": {"result": "pass", "problems": []}, "this-capture-listed": {"result": "pass", "problems": []}})
+        self.assertEqual(record["total_enforced"], 2)
+        self.assertEqual(record["patterns"]["this_capture"]["files"], {"src/a.cpp": 1})
+
+    def test_a_policy_mismatch_yields_a_failing_record(self):
+        self.repo.write("src/a.cpp", "std::mutex m;\nstd::mutex n;\nauto f = [this]() {};\n")
+        self.repo.write_allowlist(self.kept)
+        code, lines, record = self.record()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.results(record), {"record-equals-target": "fail", "this-capture-listed": "pass"})
+        self.assertEqual(
+            record["checks"]["record-equals-target"]["problems"],
+            ["src/a.cpp: mutex: 2 matches, allowed 1 (raising an entry needs owner approval)", "src/a.cpp:1: mutex", "src/a.cpp:2: mutex"],
+        )
+        self.assertLine("src/a.cpp: mutex: 2 matches, allowed 1", lines)
+
+    def test_an_entry_not_labelled_keep_fails_the_target_although_check_mode_passes(self):
+        self.repo.write_allowlist([entry("src/a.cpp", "mutex", 1, removed_by="SRV"), entry("src/a.cpp", "this_capture", 1, removed_by="keep")])
+        self.assertEqual(self.repo.run()[0], 0)
+        code, lines, record = self.record()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.results(record), {"record-equals-target": "fail", "this-capture-listed": "pass"})
+        message = "src/a.cpp: mutex: removed_by is 'SRV': every entry of the target allow-list is labelled \"keep\""
+        self.assertEqual(record["checks"]["record-equals-target"]["problems"], [message])
+        self.assertIn(message, lines)
+
+    def test_an_unlisted_capture_of_this_fails_both_checks(self):
+        self.repo.write_allowlist(self.kept[:1])
+        code, _, record = self.record()
+        self.assertEqual(code, 1)
+        expected = ["src/a.cpp: this_capture: 1 matches and no allow-list entry (adding an entry needs owner approval)", "src/a.cpp:2: this_capture"]
+        self.assertEqual(record["checks"]["this-capture-listed"], {"result": "fail", "problems": expected})
+        self.assertEqual(record["checks"]["record-equals-target"]["problems"], expected)
+
+    def test_against_adds_the_approval_check(self):
+        old = self.repo.write_allowlist(self.kept[:1], rel="old.json")
+        self.repo.write_allowlist(self.kept)
+        code, _, record = self.record("--against", str(old))
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            record["checks"]["no-unapproved-entry"],
+            {
+                "result": "fail",
+                "against": "old.json",
+                "problems": ['src/a.cpp: this_capture: entry is new against old.json and has no "approved_by" owner approval'],
+            },
+        )
+        self.assertEqual(self.results(record)["record-equals-target"], "pass")
+        self.repo.write_allowlist([self.kept[0], dict(self.kept[1], approved_by="owner, MR !21")])
+        code, _, record = self.record("--against", str(old))
+        self.assertEqual(code, 0)
+        self.assertEqual(record["checks"]["no-unapproved-entry"], {"result": "pass", "against": "old.json", "problems": []})
+
+    def test_a_missing_allowlist_fails_every_check(self):
+        old = self.repo.write_allowlist(self.kept, rel="old.json")
+        code, _, record = self.record("--against", str(old))
+        self.assertEqual(code, 1)
+        self.assertEqual(set(self.results(record).values()), {"fail"})
+        self.assertTrue(all("allow-list does not exist" in check["problems"][0] for check in record["checks"].values()))
+
+    def test_record_needs_check_mode(self):
+        with self.assertRaises(SystemExit) as raised, redirect_stdout(io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            main(["--root", str(self.repo.root), "--json", "--record", str(self.target)])
         self.assertEqual(raised.exception.code, 2)
 
 

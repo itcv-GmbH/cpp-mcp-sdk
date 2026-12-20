@@ -3,7 +3,9 @@
 This page says on which threads the SDK runs your code, what may run at the same time, which calls
 block, and what `stop()` and destruction guarantee. The headers hold the details. Identifiers in
 square brackets, such as [GAP-P-516], name the test scenario that checks a statement; the scenarios
-are listed in `tests/extensions/registry/`.
+are listed in `tests/extensions/registry/`. CM-P-252, CM-N-253 and CM-N-255 are proved by the
+policy record of each pipeline (lane L7); CM-P-256, CM-P-901 and CM-N-902 by the soak and
+benchmark records taken at milestone gates (lanes L8 and L9).
 
 Coming from 0.2.5? See [Migrating to 0.3](migration_0.3.md).
 
@@ -39,10 +41,13 @@ These options name a runtime; empty means `Runtime::shared()`: `SessionOptions::
 `StreamableHttpServerRunnerOptions::runtime`, `JwksCacheOptions::runtime` and
 `LoopbackReceiverOptions::runtime`. `StdioServerRunnerOptions::runtime` and
 `CombinedServerRunnerOptions::runtime` are not used. A `Server` runs on
-`ServerConfiguration::runtime` when it is set, else on `sessionOptions.runtime`; the session that
-`Server::create()` builds runs on the server's runtime unless `sessionOptions.runtime` names one.
-With no runtime given, `HttpServerOptions::workerThreadCount` greater than zero makes a
-`StreamableHttpServerRunner` create a private runtime with that many I/O threads.
+`ServerConfiguration::runtime` when it is set, else on `sessionOptions.runtime`, else on
+`routerOptionsOverride->runtime`. The server's router always runs on the server's runtime: a
+`routerOptionsOverride->runtime` that names another one is refused with `std::invalid_argument`.
+The session that `Server::create()` builds runs on the server's runtime unless
+`sessionOptions.runtime` names one. With no runtime given, `HttpServerOptions::workerThreadCount`
+greater than zero makes a `StreamableHttpServerRunner` create a private runtime with that many I/O
+threads.
 
 Your code does not run on an I/O thread [GAP-P-516, CM-P-066]. The exceptions are stated in their
 headers: the completion of `HttpClientRuntime::asyncExecute()`, and the continuation of a deferred
@@ -77,6 +82,23 @@ None of this code runs while the SDK holds one of its locks, so it may call back
 that called it [GAP-P-303, GAP-P-304, GAP-P-305]. One exception: a `CombinedServerRunner` calls its
 `ServerFactory` under the runner's factory lock, so the factory must not call the runner.
 
+No thread waits for the creation of the runner's stateless server: a stateless request or
+notification arriving meanwhile is deferred, and the creating thread hands it on.
+The deferred messages are handed on in the order they arrived, after the message that started
+the creation, and none arriving later overtakes them: a request is dispatched at once, a
+notification is posted to the handler executor, where its handler runs. With more than one
+handler thread their handlers then run side by side; with `kSerial` the request handlers run one
+at a time in the order the requests were handed on, and a notification's handler is not ordered
+with them. A creation that fails calls the factory once: the message that started it fails (a
+request is answered with an error, a notification is refused with `400`), each deferred request
+is answered with an error, and each deferred notification is reported to the error reporter and
+dropped. The next message that arrives starts a new creation. At most 1024 notifications wait for
+a creation; the next one is refused with `400`. Once the runner's `stop()`
+has begun, the creation hands nothing more to the server, by one rule for the message that
+started it and the waiting ones: a request is answered "Server is shutting down.", and a
+notification is not delivered - refused with `400` when it started the creation, dropped when it
+waited, its `202` sent already.
+
 ## Handler concurrency
 
 Request handlers of one client or one server run side by side by default, on every transport,
@@ -96,7 +118,7 @@ A handler may wait for the answer to a request it sends to the peer, over stdio 
 
 Give such a request a timeout (`OutboundRequestOptions::timeout`, `RequestOptions::timeout`; the
 default 0 means none). Without one, a peer that never answers holds the handler thread until
-`stop()` ends the request with an error [GAP-P-501].
+`stop()` ends the request with an error [GAP-P-501], or the shutdown of the runtime does.
 
 To get one handler at a time, in arrival order, set `jsonrpc::HandlerConcurrency::kSerial`:
 
@@ -149,10 +171,11 @@ exceptions: `StdioServerRunner::stop()` does not wait for `run()` to return, and
 destructor of the runner and of `HttpServerRuntime` waits the same way. A `stop()` called from
 inside the object's work while another `stop()` is in progress returns at once; the other one
 waits for the call it was made from [CM-P-113, CM-P-117, CM-P-121]. For the runner and
-`HttpServerRuntime`, a second `stop()` made on a thread of their runtime returns once that runtime
-is shut down: the first one then waits until the runtime's threads are joined. `isRunning()` of
-the runner and of `HttpServerRuntime` is false from the moment a `stop()` begins; it does not tell
-that the stop has finished.
+`HttpServerRuntime`, a second `stop()` made on a thread of their runtime, or inside that runtime's
+`shutdown()` (in code the shutdown runs or in an object it destroys), returns once that runtime is
+shut down: the first one then waits until the runtime's threads are joined, or for that
+`shutdown()`. `isRunning()` of the runner and of `HttpServerRuntime` is false from the moment a
+`stop()` begins; it does not tell that the stop has finished.
 
 **Waiting for your code.** `stop()` waits for the handlers and callbacks that are running, without
 a limit: a handler that ignores cancellation and blocks holds `stop()` for as long.
@@ -172,21 +195,40 @@ still pending, is answered at once with the error "Server is shutting down.", an
 arrives later is refused. A request whose handler is running is answered by that handler, and
 `stop()` waits for it.
 
+**On a shut-down runtime.** `stop()` of `HttpServerRuntime` and of the runner shuts open
+connections down only when no other thread can still run them: the runtime has threads and the
+stop is made outside them, or it is made inside a manual runtime's `poll()`. Otherwise - on an
+adopted runtime, on a thread of the runtime, or outside a manual runtime's `poll()` - the stop
+leaves a connection open: it stays with the context it runs on, where a handler still running may
+still answer, and is closed at the latest when that context is destroyed. That is when the last
+reference to the runtime goes, so for `Runtime::shared()` when the process exits, and on an
+adopted runtime when you destroy your `io_context`. Work handed
+to a connection that the shut-down runtime no longer runs (the continuation passed to an
+`HttpResumeFunction`, a handler's answer) is destroyed unrun on the thread that calls
+`shutdown()`; handed over later, on the thread that hands it over.
+On an adopted runtime, work handed to a connection before the shutdown stays with your
+`io_context`: it still runs it, and the request gets that answer, or destroys it with itself. Work
+that waits there behind other work of the same connection goes with the context unrun, because the
+connection goes on to it through the shut-down runtime's executor. On an adopted runtime that you
+never shut down, work your `io_context` did not run goes with the context when you destroy it, and
+with it the connection and the runtime it held.
+
 | Object | When `stop()` returns | Destructor |
 |---|---|---|
 | `Client` | The transport and the session have stopped, every pending request has an error, pending `sendRequestAsync()` callbacks have run once, and the handlers and callbacks that were running have returned. Request handlers that had not started never run [GAP-P-712, CM-P-060] | `stop()`, also on a thread inside the client's own callback [CM-P-068] |
 | `Server` | No handler or task work starts any more, tasks are cancelled, outbound requests have an error, subscriptions are closed, and the running handlers and task work have returned. A request whose handler is running is answered by that handler; the other pending requests get an error. A stopped server cannot start again [CM-P-123, CM-P-124, GAP-P-103] | `stop()`; dropping the last handle in a handler or task work is allowed |
-| `StdioServerRunner` | The server's tasks are cancelled, its outbound requests have an error, and its running handlers have returned. On POSIX systems the read of `run()` is interrupted at once; `run()` then stops the server and returns. `stop()` does not wait for `run()` [GAP-P-404, GAP-P-412] | `stop()`, then a wait of at most 1 s for a `run()` on another thread; on the thread inside `run()` it returns at once [GAP-P-413] |
+| `StdioServerRunner` | The server's tasks are cancelled, its outbound requests have an error, and its running handlers have returned. On POSIX systems the read of `run()` is interrupted at once; `run()` then stops the server and returns. `stop()` does not wait for `run()` [GAP-P-404, GAP-P-412] | `stop()`, then a wait of at most 1 s for a `run()` on another thread; on the thread inside `run()` it returns at once [GAP-P-413]; move assignment shuts the replaced runner down the same way first [GAP-P-415] |
 | `StreamableHttpServerRunner` | The run has ended: no connection is accepted, the servers' tasks are cancelled, their outbound requests have an error, and their handlers and task work have returned. A session id of this run gets `404` after a restart [GAP-P-501, GAP-P-512, GAP-P-513, GAP-P-506, GAP-N-502] | `stop()` |
-| `HttpServerRuntime` | No connection is accepted, idle connections are closed, and the running request handlers have returned [GAP-P-309, GAP-P-312, GAP-P-319, GAP-P-320] | `stop()`; move assignment stops the replaced server first [GAP-P-311] |
+| `HttpServerRuntime` | No connection is accepted, idle connections are closed (on a shut-down runtime only where the paragraph above says), and the running request handlers have returned [GAP-P-309, GAP-P-312, GAP-P-319, GAP-P-320] | `stop()`; move assignment stops the replaced server first [GAP-P-311] |
 | `CombinedServerRunner` | The stdio half and then the HTTP half have stopped [GAP-P-405, GAP-P-011, GAP-P-012] | Stops both halves; waits at most 1.5 s for a `start()` on another thread |
 | Streamable HTTP client transport | No call of its inbound handler or its hooks is running or will start. The session `DELETE` waits at most `sessionTerminationTimeout` (2 s); on `Runtime::manual()` no `DELETE` is sent [CM-P-104, GAP-P-206, GAP-P-210, GAP-P-211] | `stop()` |
 | Stdio client transport | The child has been shut down. On POSIX systems `stop()` does not wait for the end of the child's output, nor for a send to a child that stopped reading [GAP-P-001, GAP-P-005] | `stop()` |
 
 **Exactly once.** Every request ends exactly once: with its response, or with an error response
-for a timeout, a failed send, a stop or a destruction. After `stop()` every future obtained before
-it is ready [CM-P-033, CM-P-701]. A `Responder` that answers twice is refused [CM-N-036], and a
-request sent after `stop()` writes nothing and holds the stop error [CM-N-034].
+for a timeout, a failed send, a stop, the shutdown of its runtime or a destruction. After `stop()`
+every future obtained before it is ready [CM-P-033, CM-P-701]. A `Responder` that answers twice is
+refused [CM-N-036], and a request sent after `stop()` writes nothing and holds the stop error
+[CM-N-034].
 
 ## Cancellation
 
@@ -223,12 +265,42 @@ request sent after `stop()` writes nothing and holds the stop error [CM-N-034].
   runner on it) and `HttpClientRuntime::execute()` of a response that may stay open
   (`streamResponse`) throw `std::runtime_error`, and `asyncExecute()` completes with that failure.
   A runtime that `shutdown()` ended behaves the same way.
-- A call already in flight when its runtime shuts down is not ended by the shutdown: its timeout
-  timer no longer runs. The one exception is `HttpClientRuntime::execute()` of a response that may
-  stay open, which throws `std::runtime_error`. The completion of an `asyncExecute()` in flight
-  gets the drop only when the runtime is destroyed, so never on the shared runtime. An
-  application thread still blocked in a call when the exit handler shuts the shared runtime down
-  stays blocked until the process ends.
+- A shutdown ends every outbound request of a router, client or server on the runtime, with or
+  without a timeout, with the error "Runtime shut down before response was received.". Its future
+  is ready when `shutdown()` returns, also when another thread's `shutdown()` ended it, so a
+  handler that waits for the future, or for a typed call of a client, is not held. The shutdown
+  does not run the request's response callback: it queues it, and the callback runs once, at the
+  latest in the `stop()` or the destructor of the router or client - on the thread that calls
+  `shutdown()` only when the shutdown lets go of the last reference to that router or client (see
+  below). A handler that waits for the callback holds a shutdown that joins its thread for as long
+  as it waits. Any other call in flight is not ended by the shutdown: its timeout timer no longer
+  runs. The one exception is `HttpClientRuntime::execute()` of a response that may stay open,
+  which throws `std::runtime_error`. The completion of an `asyncExecute()` in flight gets the drop
+  only when the runtime is destroyed, so never on the shared runtime.
+- When the exit handler shuts the shared runtime down, an application thread that waits for the
+  future of such a request resumes while the process exits, after the static objects constructed
+  after the first runtime have been destroyed; one blocked in another call stays blocked until the
+  process ends. Stop your clients and servers, and join the threads that wait for their requests,
+  before `main` returns.
+- The thread that calls `shutdown()` runs none of your handlers or callbacks by itself, but it
+  destroys the objects of yours whose last reference the shutdown lets go of: functions posted to
+  the runtime that never ran, copies of the response callbacks of the requests it ends, and the
+  continuations and answers of deferred HTTP requests still queued for a connection (a
+  continuation of the runner holds its servers; on an adopted runtime the shutdown leaves these to
+  your `io_context`). A router, client or server whose last reference goes there is stopped on
+  that thread, and its stop runs there the response callbacks queued on it, those of the requests
+  the shutdown ended included: keep a reference to it past the shutdown, or stop it first, to keep
+  its callbacks off that thread. The destructors of these objects must not wait for the runtime:
+  not for work on it, for its threads, nor for a `shutdown()` on another thread, which waits until
+  this one has ended the requests. Neither they nor other code that runs inside the shutdown may
+  call that runtime's `shutdown()` while one of the runtime's own threads may be inside
+  `shutdown()` too: called on a thread that is not one of the runtime's, that call joins the
+  runtime's threads, and that one waits for this one. The `stop()` that ends the run of an
+  `HttpServerRuntime` or runner on a shut-down runtime makes that call: stop them before the
+  shutdown, or keep a reference to them past it. A server that the runner stops for a session it
+  closed is neither stopped nor destroyed there when the requests the shutdown ends were that
+  server's last work: its stop finishes on the next thread that stops it or waits for its work,
+  at the latest in the runner's `stop()` or destructor.
 - `exit()` called from a handler thread ends the process normally [CM-P-010].
 - Stop your clients, servers and runners before `main` returns, and before you shut down a
   runtime they use. A runtime that shuts down joins a thread that is inside one of your handlers
@@ -244,8 +316,6 @@ request sent after `stop()` writes nothing and holds the stop error [CM-N-034].
   floods notifications while a callback blocks grows that queue, and memory, without a limit.
 - **Notification handlers of the HTTP server** for one session may run at the same time and in
   another order than they arrived.
-- **Stateless server creation.** While a `ServerFactory` call builds the stateless server, a
-  notification or response that needs that server holds a handler thread until the factory returns.
 - **Windows, stdio server.** A read of stdin cannot be interrupted. After `stop()`, `run()` returns
   when the next line or the end of the input arrives; `~StdioServerRunner` stops waiting for it
   after 1 s.

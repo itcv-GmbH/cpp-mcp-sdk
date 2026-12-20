@@ -70,6 +70,9 @@ stages:
 # ---------------------------------------------------------------------------
 # Codebase enforcement checks (naming, include policy, namespace layout,
 # index hygiene, version consistency, extension scenario registry + tooling).
+# The job is also lane L7 of the concurrency plan: it writes the policy record
+# (check_concurrency_policy.py --record, plan section 6.9) and its lane
+# metadata, from which evidence:collect builds the L7 evidence record.
 # ---------------------------------------------------------------------------
 
 lint:codebase-checks:
@@ -77,10 +80,33 @@ lint:codebase-checks:
   image: python:3.12-slim
   tags: [linux, docker]
   timeout: 30m
+  variables:
+    # The commit whose allow-list is the T0 baseline (plan section 6.9): the
+    # record's no-unapproved-entry check compares the allow-list with it.
+    CM_POLICY_T0_COMMIT: 69bf20e28336429de8cc92a2030802fe762a7ddb
   before_script:
     - apt-get update -qq
     - apt-get install -y -qq --no-install-recommends git
   script:
+    - rm -rf build/ci/policy build/ci/evidence-meta
+    - mkdir -p build/ci/policy
+    - started_at="$(date -u +%FT%TZ)"
+    - git fetch --quiet --depth=1 origin "$CM_POLICY_T0_COMMIT"
+    - git show FETCH_HEAD:tools/checks/concurrency_allowlist.json > "build/ci/policy/concurrency_allowlist-$CM_POLICY_T0_COMMIT.json"
+    - policy_rc=0
+    - >-
+      python3 tools/checks/check_concurrency_policy.py
+      --against "build/ci/policy/concurrency_allowlist-$CM_POLICY_T0_COMMIT.json"
+      --record build/ci/policy/policy-record.json || policy_rc=$?
+    - >-
+      python3 tools/extensions/collect_ci_evidence.py write-meta
+      --lane L7-policy
+      --out "$CI_PROJECT_DIR/build/ci/evidence-meta/L7-policy.json"
+      --exit-code "$policy_rc"
+      --started-at "$started_at"
+      --finished-at "$(date -u +%FT%TZ)"
+      --compiler "Python $(python3 -c 'import platform; print(platform.python_version())')"
+      --policy build/ci/policy/policy-record.json
     - python3 tools/checks/run_checks.py
     - python3 tools/checks/test_check_extension_scenarios.py
     - python3 tools/checks/test_check_concurrency_policy.py
@@ -96,6 +122,16 @@ lint:codebase-checks:
     - python3 tools/extensions/test_make_evidence.py
     - python3 tools/extensions/test_collect_ci_evidence.py
     - python3 tools/extensions/test_run_isolated_scenarios.py
+    # The policy record's checks, after every other check has reported.
+    - test "$policy_rc" -eq 0
+  # The policy record and the lane metadata are evidence inputs (plan section 4):
+  # kept as long as the other lanes' inputs.
+  artifacts:
+    when: always
+    expire_in: 6 months
+    paths:
+      - build/ci/policy/
+      - build/ci/evidence-meta/L7-policy.json
 
 # ---------------------------------------------------------------------------
 # Linux (Conan Center binaries where available; boost builds from source
@@ -948,6 +984,12 @@ diag:linux:child-exit-gdb:
 # XMLs, or reported any gating scenario in tests/extensions/registry/ as anything
 # other than "pass". The four DEV-2 upstream mcp==2.2.0 gaps (python-sdk#3776; two related to #3800)
 # are passed as explicit --known-gap IDs and must still have been executed.
+# Lane L7 comes from lint:codebase-checks (the policy record). Lanes L8 (soak) and
+# L9 (benchmark) run at milestone gates on the developer machine of the T0
+# baseline, not in pipelines (plan section 17, amendment D29 d): their scenarios
+# carry "lane_kind": "milestone", so this job verifies an L8 or L9 record only
+# when its lane metadata is present and otherwise prints a NOTICE (not run,
+# neither a pass nor a failure). The local recipe is in tests/extensions/README.md.
 # ---------------------------------------------------------------------------
 
 evidence:collect:
@@ -976,6 +1018,8 @@ evidence:collect:
         - .gitlab-ci.yml
         - VERSION
   needs:
+    - job: lint:codebase-checks
+      artifacts: true
     - job: build:linux:gcc-14
       artifacts: true
     - job: build:linux:gcc-14:debug
@@ -1013,6 +1057,7 @@ evidence:collect:
       --expected-lane L5-conformance-official
       --expected-lane L6-sanitize-address
       --expected-lane L6-sanitize-thread
+      --expected-lane L7-policy
       --verify-l1-catch2-lane L6-sanitize-address
       --verify-l1-catch2-lane L6-sanitize-thread
       --require-catch2-lane L2-auth-off

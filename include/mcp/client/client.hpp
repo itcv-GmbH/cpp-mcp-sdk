@@ -123,7 +123,11 @@ namespace mcp::client
  * - A ResponseCallback (sendRequestAsync) runs once, on the handler executor too, one at a time
  *   with the notification handlers and in the order the responses arrived. It gets an error
  *   response when the request could not be sent, timed out, or was still pending when stop()
- *   ran; stop() returns after the callback has run.
+ *   ran; stop() returns after the callback has run. A request still pending when the client's
+ *   runtime shuts down gets the error "Runtime shut down before response was received.". Its
+ *   callback does not run on the thread that shuts the runtime down: like every callback queued
+ *   once the runtime is shut down (see the next item), it runs on a thread of the application
+ *   that calls the client, at the latest in stop() or the destructor.
  * - The ErrorReporter of the session options is called on the handler executor as well, in the
  *   queue of the notification handlers, whatever thread found the error. A report whose turn
  *   comes after stop() has begun is dropped. Two exceptions: what create() reports while it

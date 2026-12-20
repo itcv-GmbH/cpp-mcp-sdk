@@ -1428,6 +1428,188 @@ TEST_CASE("stdio server: dropping the last runner handle from a handler on the r
 #endif
 }
 
+TEST_CASE("stdio server: move assignment over a runner whose run() waits for input on stdin stops that runner first", "[concurrency][gap][GAP-P-415]")
+{
+#ifdef _WIN32
+  SKIP("POSIX descriptors: on Windows a read of stdin cannot be interrupted, so the replaced run() would not end before the next line (DEV-1)");
+#else
+  // The assigned-to runner reads stdin on another thread and holds the server it started.
+  // Assigning another runner over it must shut it down as its destructor would: when the
+  // assignment returns, that server is stopped and the run ends; nothing of the replaced
+  // runner keeps running out of every handle's reach.
+  bool serverBuilt = false;
+  bool serverStoppedByAssignment = false;
+  bool returnedAfterAssignment = false;
+  std::exception_ptr runError;
+  {
+    StdinPipe pipe;  // The peer keeps its end open and sends nothing.
+    std::promise<std::shared_ptr<mcp::server::Server>> built;
+    std::future<std::shared_ptr<mcp::server::Server>> builtServer = built.get_future();
+    mcp::server::StdioServerRunner runner(
+      [&built]() -> std::shared_ptr<mcp::server::Server>
+      {
+        std::shared_ptr<mcp::server::Server> server = makeMinimalServer();
+        built.set_value(server);
+        return server;
+      });
+    std::promise<void> returnedPromise;
+    std::future<void> returned = returnedPromise.get_future();
+    std::thread reader(
+      [&runner, &returnedPromise, &runError]() -> void
+      {
+        try
+        {
+          runner.run();
+        }
+        catch (...)
+        {
+          runError = std::current_exception();
+        }
+        returnedPromise.set_value();
+      });
+
+    // The factory runs inside run(), after run() took its hold of the runner's state.
+    serverBuilt = builtServer.wait_for(kMustHappen) == std::future_status::ready;
+    if (serverBuilt)
+    {
+      const std::shared_ptr<mcp::server::Server> server = builtServer.get();
+      runner = mcp::server::StdioServerRunner(makeMinimalServer);
+      serverStoppedByAssignment = server->session()->state() == mcp::lifecycle::session::SessionState::kStopped;
+      returnedAfterAssignment = returned.wait_for(kStopBound) == std::future_status::ready;
+    }
+
+    // Cleanup for the join when the assignment left the replaced run reading.
+    pipe.closeWriter();
+    reader.join();
+  }
+
+  REQUIRE(serverBuilt);
+  REQUIRE_FALSE(runError);
+  REQUIRE(serverStoppedByAssignment);
+  REQUIRE(returnedAfterAssignment);
+#endif
+}
+
+#ifndef _WIN32
+namespace
+{
+
+/// The tool of the case that assigns over a runner from its own request handler.
+constexpr std::string_view kAssignOverTool = "assign-over";
+
+/// What that case shares with the runner's factory and the tool's handler.
+struct AssignmentFromHandler
+{
+  mcp::server::StdioServerRunner *runner = nullptr;
+  std::promise<std::shared_ptr<mcp::server::Server>> built;
+  /// How long the assignment in the tool's handler took.
+  std::promise<std::chrono::milliseconds> assigned;
+};
+
+}  // namespace
+#endif
+
+TEST_CASE("stdio server: move assignment over a runner from inside one of its request handlers returns within its bound instead of waiting for itself", "[concurrency][gap]")
+{
+#ifdef _WIN32
+  SKIP("POSIX descriptors: on Windows a read of stdin cannot be interrupted, so the replaced run() would not end before the next line (DEV-1)");
+#else
+  // A request handler of the runner, on a handler thread, assigns another runner over the one
+  // whose run() dispatched it. The assignment shuts the replaced runner down as its destructor
+  // would: it stops it and waits for its run() at most one second. That run() waits for the
+  // handler, so the assignment returns at that bound instead of waiting for itself, and the run
+  // ends once the handler returned.
+  const auto shared = std::make_shared<AssignmentFromHandler>();
+  bool serverBuilt = false;
+  bool operating = false;
+  bool requestWritten = false;
+  std::optional<std::chrono::milliseconds> assignmentTook;
+  bool returnedAfterHandler = false;
+  bool replacedServerStopped = false;
+  std::exception_ptr runError;
+  {
+    StdinPipe pipe;  // The peer keeps its end open between its lines.
+    mcp::server::StdioServerRunner runner(
+      [shared]() -> std::shared_ptr<mcp::server::Server>
+      {
+        std::shared_ptr<mcp::server::Server> server = makeMinimalServer();
+        mcp::server::ToolDefinition definition;
+        definition.name = std::string(kAssignOverTool);
+        definition.inputSchema = mcp::jsonrpc::JsonValue::object();
+        definition.inputSchema["type"] = "object";
+        definition.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+        server->registerTool(std::move(definition),
+                             [shared](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                             {
+                               const auto began = std::chrono::steady_clock::now();
+                               *shared->runner = mcp::server::StdioServerRunner(makeMinimalServer);
+                               shared->assigned.set_value(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began));
+                               return mcp::server::CallToolResult::text("assigned");
+                             });
+        shared->built.set_value(server);
+        return server;
+      });
+    shared->runner = &runner;
+    std::promise<void> returnedPromise;
+    std::future<void> returned = returnedPromise.get_future();
+    std::thread reader(
+      [&runner, &returnedPromise, &runError]() -> void
+      {
+        try
+        {
+          runner.run();
+        }
+        catch (...)
+        {
+          runError = std::current_exception();
+        }
+        returnedPromise.set_value();
+      });
+
+    std::future<std::shared_ptr<mcp::server::Server>> builtServer = shared->built.get_future();
+    serverBuilt = builtServer.wait_for(kMustHappen) == std::future_status::ready;
+    if (serverBuilt)
+    {
+      const std::shared_ptr<mcp::server::Server> server = builtServer.get();
+      // The handshake as a client makes it: notifications/initialized once initialize is answered.
+      // The runner hands the request to a handler thread and handles the notification on its read
+      // thread, and the session drops a notifications/initialized that comes before it answered
+      // initialize; the answer goes to /dev/null, the session's state shows it. The request is
+      // written once the handshake is done, so the session does not refuse it.
+      const auto sessionReached = [&server](mcp::lifecycle::session::SessionState state) -> bool
+      { return waitUntil(kMustHappen, [&server, state]() -> bool { return server->session()->state() == state; }); };
+      operating = pipe.writeLine(makeLegacyInitializeLine()) && sessionReached(mcp::lifecycle::session::SessionState::kInitialized)
+        && pipe.writeLine(R"({"jsonrpc":"2.0","method":"notifications/initialized"})") && sessionReached(mcp::lifecycle::session::SessionState::kOperating);
+      requestWritten = operating && pipe.writeLine(R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":")" + std::string(kAssignOverTool) + R"(","arguments":{}}})");
+      std::future<std::chrono::milliseconds> assigned = shared->assigned.get_future();
+      if (requestWritten && assigned.wait_for(kMustHappen + kStopBound) == std::future_status::ready)
+      {
+        assignmentTook = assigned.get();
+      }
+      returnedAfterHandler = assignmentTook.has_value() && returned.wait_for(kStopBound) == std::future_status::ready;
+      replacedServerStopped = server->session()->state() == mcp::lifecycle::session::SessionState::kStopped;
+    }
+    if (requestWritten && !assignmentTook.has_value())
+    {
+      cm_support::failAndAbandon("the assignment from inside the request handler did not return: it waits for the run that waits for the handler");
+    }
+
+    // Cleanup for the join when the assignment left the replaced run reading.
+    pipe.closeWriter();
+    reader.join();
+  }
+
+  REQUIRE(serverBuilt);
+  REQUIRE(operating);
+  REQUIRE(requestWritten);
+  REQUIRE_FALSE(runError);
+  REQUIRE(assignmentTook.has_value());
+  CHECK(*assignmentTook < kStopBound);
+  CHECK(returnedAfterHandler);
+  CHECK(replacedServerStopped);
+#endif
+}
+
 // ===========================================================================
 // G-15: negotiated state read while initialize is handled
 // ===========================================================================

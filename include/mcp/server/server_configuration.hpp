@@ -49,7 +49,10 @@ struct ServerConfiguration
 
   /// Optional RouterOptions for this server's router. Only maxConcurrentInFlightRequests, a
   /// non-empty errorReporter and a non-empty runtime are taken from it; the handler concurrency
-  /// comes from sessionOptions, and the deprecated pool fields are ignored.
+  /// comes from sessionOptions, and the deprecated pool fields are ignored. The router runs on
+  /// the server's runtime (see `runtime`): a runtime named here selects it only when `runtime`
+  /// and `sessionOptions.runtime` are both empty, and one that differs from the one of those two
+  /// that is set is refused with std::invalid_argument when the server is constructed.
   std::optional<jsonrpc::RouterOptions> routerOptionsOverride;
 
   /// Caching hints (ttlMs / cacheScope) applied to modern (2026-07-28+)
@@ -65,11 +68,14 @@ struct ServerConfiguration
   /// Deterministic tools/list ordering; see ToolListOrdering.
   std::optional<ToolListOrdering> toolListOrdering;
 
-  /// The runtime this server runs on: its request handlers, task work and ordered callbacks.
-  /// When empty, `sessionOptions.runtime`, then `routerOptionsOverride->runtime`, then
-  /// `runtime::Runtime::shared()` is used. Server::create(ServerConfiguration) builds the
-  /// server's session on the runtime so chosen when `sessionOptions.runtime` is empty; when both
-  /// are set, the server runs on this one and its session on `sessionOptions.runtime`.
+  /// The one runtime this server and its router run on: its request handlers, task work and
+  /// ordered callbacks. When empty, `sessionOptions.runtime`, then `routerOptionsOverride->runtime`,
+  /// then `runtime::Runtime::shared()` is used. A `routerOptionsOverride->runtime` that differs
+  /// from this field, or from `sessionOptions.runtime` when this field is empty, makes the server's
+  /// construction (Server::create() included) throw std::invalid_argument naming both fields.
+  /// Server::create(ServerConfiguration) builds the server's session on the runtime so chosen
+  /// when `sessionOptions.runtime` is empty; when both are set, the server runs on this one and
+  /// its session on `sessionOptions.runtime`.
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

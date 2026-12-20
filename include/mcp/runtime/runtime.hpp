@@ -63,11 +63,15 @@ public:
   /// on `shared()` returns it shut down: in the destructor of a static object constructed before
   /// the first runtime, in an exit handler registered before, and on a thread still running.
   /// Work posted to it is destroyed unrun, and a call of the SDK that needs it fails at once. A
-  /// call already in flight when it shut down is not ended by the shutdown (see `shutdown()`): an
-  /// application thread still blocked in one stays blocked until the process ends. A shared
-  /// runtime first asked for after that handler ran, or when `std::atexit` refused the handler,
-  /// is returned shut down as well; so is one whose `shutdown()` anybody called: it is not
-  /// created again.
+  /// call already in flight when it shut down ends only as `shutdown()` says: an outbound request
+  /// of a router, client or server ends with an error, and an application thread still blocked in
+  /// another call stays blocked until the process ends. An application thread that waits for such
+  /// a request's future resumes inside the exit handler, while the process exits: the static
+  /// objects constructed after the first runtime are destroyed already. Stop the clients and
+  /// servers before `main` returns, and join the threads that wait for their requests. A shared
+  /// runtime first asked for after that handler ran, or when `std::atexit` refused the handler, is
+  /// returned shut down as well; so is one whose `shutdown()` anybody called: it is not created
+  /// again.
   [[nodiscard]] static auto shared() -> std::shared_ptr<Runtime>;
 
   /// Creates a deterministic single-threaded runtime with no background threads.
@@ -116,10 +120,49 @@ public:
   /// resolver is joined when the resolver returns (at most four at a time); lookups still queued
   /// are dropped.
   ///
-  /// A call of the SDK that needs the runtime fails at once after its shutdown. A call already in
-  /// flight is not ended by the shutdown (its timeout timer no longer runs), except
-  /// `transport::http::HttpClientRuntime::execute()` of a response that stays open, which
-  /// throws: stop the clients, servers and runners that use the runtime before the runtime.
+  /// A call of the SDK that needs the runtime fails at once after its shutdown. The shutdown ends
+  /// every outbound request in flight of a `jsonrpc::Router` on this runtime, and so of a
+  /// `client::Client` or `server::Server`, with the error response "Runtime shut down before
+  /// response was received.", whether or not it has a timeout: its future is ready when
+  /// shutdown() returns. Called on several threads at once, one of them ends the requests and the
+  /// others return once it has; a call nested in that delivery, on its thread, does not wait for
+  /// it. The shutdown does not run a response callback of such a request (`Router::sendRequest()`
+  /// with a callback, `Client::sendRequestAsync()`): it queues it, and the callback runs once, on
+  /// the next thread that stops, waits for or destroys that router or client, or queues another
+  /// callback on it - the thread inside shutdown() only when what the shutdown destroys there
+  /// does so, as the last reference to that router or client does (see below). A handler that
+  /// waits for such a callback therefore holds a shutdown that joins its thread for as long as it
+  /// waits; one that waits for the future, or for a typed call of a client, does not.
+  /// `transport::http::HttpClientRuntime::execute()` of a response that stays open throws. Any
+  /// other call in flight is not ended by the shutdown (a timeout timer no longer runs): stop the
+  /// clients, servers and runners that use the runtime before the runtime.
+  /// On an adopted runtime the shutdown ends the same requests; work that the application's
+  /// executors hold already still runs there, and stopping those executors without calling
+  /// shutdown() ends nothing.
+  ///
+  /// The thread that calls shutdown(), the destructor's included, runs no handler or callback of
+  /// the application by itself, but it destroys the objects of the application whose last
+  /// reference the shutdown lets go of: the functions posted to the runtime's executors that
+  /// never ran, when it drains them (a shutdown() called on none of the runtime's threads); the
+  /// copies of the response callbacks of the requests it ends; and the continuations and answers
+  /// of deferred requests of a `transport::http::HttpServerRuntime` still queued for a
+  /// connection, with what they hold (a continuation of a `server::StreamableHttpServerRunner`
+  /// holds the runner's servers) - on an adopted runtime it leaves those to the application's
+  /// context. A router, client or server whose last reference goes there is stopped on that
+  /// thread, and its stop runs there the response callbacks queued on it, those of the requests
+  /// the shutdown ended included: keep a reference to it past the shutdown, or stop it first, to
+  /// keep its callbacks off that thread. A destructor of such an object must not wait for the
+  /// runtime: not for work on its executors, for its threads, nor for a shutdown() on another
+  /// thread, which waits until this one has ended the requests. Neither it nor other code that
+  /// runs inside the shutdown may call this runtime's shutdown() while one of the runtime's own
+  /// threads may be inside shutdown() as well: called on a thread that is not one of the
+  /// runtime's, that call joins the runtime's threads, and that one waits for this one. The
+  /// stop() that ends the run of an `HttpServerRuntime` or runner on a shut-down runtime makes
+  /// that call: stop them before the shutdown, or keep a reference to them past it. A
+  /// `server::Server` that such a runner stops because it closed its session is not stopped
+  /// there, nor destroyed, when the requests the shutdown ends were that server's last work: its
+  /// stop finishes on the next thread that stops it or waits for its work, at the latest in the
+  /// runner's `stop()` or destructor.
   ///
   /// Boost.Asio's `execution_context::shutdown()` runs only when the runtime and all live
   /// executors/strands/timers referencing it are destroyed, so concurrent `strand` and

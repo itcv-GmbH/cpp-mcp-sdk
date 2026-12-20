@@ -505,5 +505,183 @@ class CollectCiEvidenceTests(unittest.TestCase):
         self.assertEqual(written["catch2_junit"], ["build/ci/catch2-l1"])
 
 
+SOAK_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="(empty)" tests="1" failures="{failures}">
+  <testcase name="mcp_sdk_test_ext_tasks" classname="mcp_sdk_test_ext_tasks" time="30" status="{status}">
+    {failure}<properties><property name="cmake_labels" value="cm;concurrency"/></properties>
+  </testcase>
+</testsuite>
+"""
+
+
+def bench_record(http_ping_rps=1000.0):
+    runs = [
+        {
+            "transport": transport,
+            "method": method,
+            "concurrency": concurrency,
+            "requests": 200,
+            "throughput_rps": http_ping_rps if (transport, method, concurrency) == ("http", "ping", 64) else 1000.0,
+            "latency_ms": {"p50": 2.0},
+        }
+        for transport in ("stdio", "http")
+        for method in ("ping", "tools/call")
+        for concurrency in (1, 64)
+    ]
+    return {"tool": "mcp_sdk_bench_roundtrip", "os": "Darwin", "hardware_concurrency": 16, "build_type": "Release", "quick": False, "background_errors": 0, "runs": runs}
+
+
+class PolicyAndMilestoneLaneTests(unittest.TestCase):
+    """L7 from the policy record; L8 and L9 verified when present and a notice when absent."""
+
+    def setUp(self):
+        self.repo = TempRepo()
+        self.addCleanup(self.repo.close)
+        self.meta_dir = self.repo.root / "build" / "ci" / "evidence-meta"
+        self.out_dir = self.repo.root / "evidence"
+        self.repo.write(
+            "tests/extensions/registry/tsk_lanes.json",
+            json.dumps(
+                {
+                    "package": "TSK",
+                    "scenarios": [
+                        {"id": "TSK-P-750", "polarity": "positive", "rows": ["TSK-01"], "lane": "L7", "test": "policy:record-equals-target", "case": "policy: equals the target"},
+                        {"id": "TSK-P-850", "polarity": "positive", "rows": ["TSK-01"], "lane": "L8", "lane_kind": "milestone", "test": "soak:concurrency", "case": "soak"},
+                        {"id": "TSK-P-950", "polarity": "positive", "rows": ["TSK-01"], "lane": "L9", "lane_kind": "milestone", "test": "bench:within-threshold", "case": "within"},
+                        {"id": "TSK-N-950", "polarity": "negative", "rows": ["TSK-01"], "lane": "L9", "lane_kind": "milestone", "test": "bench:no-failure", "case": "no failure"},
+                    ],
+                }
+            ),
+        )
+        self.repo.write("build/ci/junit-l1.xml", CTEST_L1_XML)
+        self.repo.write("build/ci/catch2-l1/mcp_sdk_test_ext_tasks.xml", CATCH2_L1_XML)
+        self.meta("L1-unit-linux", ctest_junit=["build/ci/junit-l1.xml"], catch2_junit=["build/ci/catch2-l1"])
+        self.repo.write("build/ci/junit-l3.xml", CTEST_L3_OK_XML)
+        self.repo.write("build/ci/junit-l3-gap.xml", CTEST_L3_GAP_FAIL_XML)
+        self.meta("L3-interop-python", ctest_junit=["build/ci/junit-l3.xml", "build/ci/junit-l3-gap.xml"])
+        self.policy("pass")
+
+    def meta(self, lane, exit_code=0, **inputs):
+        fields = {"ctest_junit": [], "catch2_junit": [], "conformance": []}
+        fields.update(inputs)
+        write_meta_file(
+            out=self.meta_dir / f"{lane}.json",
+            lane=lane,
+            compiler="GNU 14.2.0",
+            os_name="Ubuntu 24.04",
+            started_at="2026-12-20T10:00:00Z",
+            finished_at="2026-12-20T10:01:00Z",
+            exit_code=exit_code,
+            peer_versions={},
+            **fields,
+        )
+
+    def policy(self, result, exit_code=0):
+        checks = {"record-equals-target": {"result": result, "problems": [] if result == "pass" else ["src/a.cpp: mutex: 2 matches, allowed 1"]}}
+        self.repo.write("build/ci/policy/record.json", json.dumps({"patterns": {}, "total_enforced": 0, "checks": checks}))
+        self.meta("L7-policy", exit_code=exit_code, policy=["build/ci/policy/record.json"])
+
+    def soak(self, status="run", repeat=200, sanitizer="thread"):
+        failure = '<failure message="Failed"/>' if status == "fail" else ""
+        self.repo.write("build/soak/junit.xml", SOAK_XML.format(failures=int(status == "fail"), status=status, failure=failure))
+        self.meta("L8-soak-tsan-macos", ctest_junit=["build/soak/junit.xml"], repeat=repeat, sanitizer=sanitizer)
+
+    def bench(self, http_ping_rps=1000.0):
+        self.repo.write("build/bench/base.json", json.dumps(bench_record()))
+        self.repo.write("build/bench/now.json", json.dumps(bench_record(http_ping_rps)))
+        self.meta("L9-bench-macos", bench=["build/bench/now.json"], bench_baseline="build/bench/base.json")
+
+    def collect(self, expected=("L1-unit-linux", "L3-interop-python", "L7-policy")):
+        return collect_and_verify(
+            root=self.repo.root,
+            meta_dir=self.meta_dir,
+            out_dir=self.out_dir,
+            commit=COMMIT,
+            host="gitlab",
+            expected_lanes=list(expected),
+            known_gaps=["TSK-P-801"],
+            verify_l1_catch2_lanes=[],
+            require_catch2_lanes=[],
+            require_ctest_passes=[],
+        )
+
+    def results(self, lane):
+        record = json.loads((self.out_dir / f"{lane}-{COMMIT}.json").read_text())
+        return {entry["id"]: entry["result"] for entry in record["scenarios"]}
+
+    def test_the_policy_lane_record_passes_and_milestone_lanes_absent_are_notices(self):
+        problems, notices, written = self.collect()
+        self.assertEqual(problems, [])
+        self.assertEqual(len(written), 3)
+        self.assertEqual(self.results("L7-policy"), {"TSK-P-750": "pass"})
+        self.assertEqual(
+            notices,
+            [
+                f"lane L8 runs at milestone gates and has no record for commit {COMMIT}: TSK-P-850 not verified (not run, neither a pass nor a failure)",
+                f"lane L9 runs at milestone gates and has no record for commit {COMMIT}: TSK-N-950, TSK-P-950 not verified (not run, neither a pass nor a failure)",
+            ],
+        )
+
+    def test_a_policy_mismatch_fails_the_policy_lane(self):
+        self.policy("fail", exit_code=1)
+        problems, _, _ = self.collect()
+        self.assertEqual(self.results("L7-policy"), {"TSK-P-750": "fail"})
+        self.assertIn("lane L7-policy: exit_code is 1 (expected 0)", problems)
+        self.assertTrue(any(f"TSK-P-750 result is 'fail' for commit {COMMIT}" in problem for problem in problems), problems)
+
+    def test_a_missing_policy_lane_fails(self):
+        (self.meta_dir / "L7-policy.json").unlink()
+        problems, _, _ = self.collect()
+        self.assertIn("missing expected lane metadata: L7-policy", problems)
+        self.assertIn(f"TSK-P-750: no pass result in the evidence for commit {COMMIT}", problems)
+
+    def test_present_milestone_lanes_that_pass_are_verified(self):
+        self.soak()
+        self.bench()
+        problems, notices, written = self.collect()
+        self.assertEqual(problems, [])
+        self.assertEqual(notices, [])
+        self.assertEqual(len(written), 5)
+        self.assertEqual(self.results("L8-soak-tsan-macos"), {"TSK-P-850": "pass"})
+        self.assertEqual(self.results("L9-bench-macos"), {"TSK-P-950": "pass", "TSK-N-950": "pass"})
+
+    def test_present_milestone_lanes_that_fail_fail(self):
+        self.soak(status="fail")
+        self.bench(http_ping_rps=800.0)
+        problems, notices, _ = self.collect()
+        self.assertEqual(notices, [])
+        self.assertEqual(self.results("L8-soak-tsan-macos"), {"TSK-P-850": "fail"})
+        self.assertEqual(self.results("L9-bench-macos"), {"TSK-P-950": "fail", "TSK-N-950": "pass"})
+        self.assertIn("lane L8-soak-tsan-macos: soak:concurrency: tests that did not pass every run: mcp_sdk_test_ext_tasks", problems)
+        self.assertIn("lane L9-bench-macos: bench:within-threshold: now.json: http ping at 64: 800 req/s, below 0.9 x 1000", problems)
+        for scenario_id in ("TSK-P-850", "TSK-P-950"):
+            self.assertTrue(any(f"{scenario_id} result is 'fail'" in problem for problem in problems), (scenario_id, problems))
+
+    def test_a_soak_shorter_than_its_count_or_without_thread_sanitizer_fails(self):
+        for repeat, sanitizer in ((50, "thread"), (200, "address")):
+            with self.subTest(repeat=repeat, sanitizer=sanitizer):
+                for path in self.out_dir.glob("*.json"):
+                    path.unlink()
+                self.soak(repeat=repeat, sanitizer=sanitizer)
+                problems, _, _ = self.collect()
+                self.assertEqual(self.results("L8-soak-tsan-macos"), {"TSK-P-850": "fail"})
+                self.assertTrue(any("TSK-P-850 result is 'fail'" in problem for problem in problems), problems)
+
+    def test_write_meta_records_the_new_inputs_and_detects_the_sanitizer(self):
+        build = self.repo.root / "build" / "tsan"
+        self.repo.write("build/tsan/CMakeCache.txt", "CMAKE_BUILD_TYPE:STRING=Release\nMCP_SDK_SANITIZER:STRING=thread\n")
+        out = self.meta_dir / "L8-cli.json"
+        arguments = ["write-meta", "--lane", "L8-cli", "--out", str(out), "--exit-code", "0", "--started-at", "s", "--finished-at", "f"]
+        arguments += ["--compiler", "AppleClang 21", "--build-dir", str(build), "--os", "macOS", "--ctest-junit", "build/soak/junit.xml", "--repeat", "200"]
+        arguments += ["--policy", "build/ci/policy/record.json", "--bench", "b.json", "--bench-baseline", "base.json"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(arguments), 0)
+        written = json.loads(out.read_text())
+        self.assertEqual(
+            {key: written[key] for key in ("repeat", "sanitizer", "policy", "bench", "bench_baseline")},
+            {"repeat": 200, "sanitizer": "thread", "policy": ["build/ci/policy/record.json"], "bench": ["b.json"], "bench_baseline": "base.json"},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

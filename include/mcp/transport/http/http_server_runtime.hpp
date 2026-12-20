@@ -90,9 +90,11 @@ public:
   /// inside a handler of this runtime, or on an I/O thread of its runtime, while a
   /// stop() is under way throws std::logic_error instead, because that stop()
   /// waits for the handler or may need the thread. One called on any other thread
-  /// of the runtime throws std::runtime_error once the runtime is shut down
+  /// of the runtime, or inside the runtime's shutdown(), throws
+  /// std::runtime_error once the runtime is shut down
   /// (runtime::Runtime::shutdown()), because that stop() then waits until the
-  /// runtime's threads are joined. A start() while the server runs does nothing.
+  /// runtime's threads are joined and the shutdown has ended its requests. A
+  /// start() while the server runs does nothing.
   auto start() -> void;
   /// Stops the server: no connection is accepted any more, idle connections are
   /// ended, and stop() waits for the request handlers that run - a stop() called
@@ -111,11 +113,27 @@ public:
   /// stop() and the destructor then wait until that shutdown has joined the
   /// runtime's threads - none when called on one of them - and for the handler
   /// calls that still run on other threads, and the requests that wait for an
-  /// answer get none. Their connections are shut down, and released once the
-  /// runtime itself goes. A stop() that comes while another one is under way
-  /// and is called on any other thread of the runtime returns once the runtime
-  /// is shut down, because the other one then waits for that thread. Blocks only
-  /// the calling thread.
+  /// answer get none. Their connections are shut down where no other thread can
+  /// still run them: after the shutdown has joined the threads of a runtime that
+  /// has threads, and from inside the poll() of a manual runtime. Otherwise - an
+  /// adopted runtime, whose shutdown joins none of the application's threads, a
+  /// stop() on a thread of the runtime, or outside the poll() of a manual one - a
+  /// connection is left to the thread that may still be inside one of its
+  /// handlers, which may still answer its request. A connection is released once
+  /// the context it runs on goes: the runtime, or the application's context of an
+  /// adopted runtime. Work handed to a connection that the shut-down runtime runs
+  /// no more (the continuation passed to a resume function, a handler's answer) is
+  /// destroyed unrun: on the thread that shuts the runtime down, or, handed over
+  /// after that, on the thread that hands it over. On an adopted runtime, work
+  /// handed over before the shutdown stays with the application's context, which
+  /// still runs it or destroys it with itself; work that waits there behind other
+  /// work of the same connection goes with the context unrun, because the
+  /// connection goes on to it through the shut-down runtime's executor. A stop()
+  /// that comes while another one is under way and is called on any other thread
+  /// of the runtime, or inside the runtime's shutdown() (the destructor of a
+  /// server whose last reference the shutdown lets go of), returns once the
+  /// runtime is shut down, because the other one then waits for that thread or
+  /// that shutdown. Blocks only the calling thread.
   auto stop() noexcept -> void;
   [[nodiscard]] auto isRunning() const noexcept -> bool;
   [[nodiscard]] auto localPort() const noexcept -> std::uint16_t;

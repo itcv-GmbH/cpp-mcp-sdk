@@ -25,6 +25,7 @@
 
 #include "mcp/auth/access_token_provider.hpp"
 #include "mcp/detail/async_scope.hpp"
+#include "mcp/detail/cancel_source.hpp"
 #include "mcp/detail/completion.hpp"
 #include "mcp/jsonrpc/message.hpp"
 #include "mcp/jsonrpc/notification.hpp"
@@ -81,18 +82,70 @@ static auto guardExecutor(http::StreamableHttpClient::RequestExecutor executor, 
   };
 }
 
-static auto guardExecutor(ClientAccess::AsyncRequestExecutor executor, Running running) -> ClientAccess::AsyncRequestExecutor
+using ExchangeCompletion = ::mcp::detail::Completion<http::ServerResponse>;
+
+namespace
 {
-  return [executor = std::move(executor), running = std::move(running)](http::ServerRequest request, ::mcp::detail::Completion<http::ServerResponse> completion) -> void
+
+/// A completion that the executor of the exchanges has not called yet. An exchange that the
+/// shutdown of its runtime leaves in the stopped I/O context is destroyed only with that runtime,
+/// and with it what the exchange holds. The completion refers to the operation of the client, and
+/// through it to the client and the runtime: held by the exchange, it would keep the runtime, and
+/// so itself, alive for good. The exchange holds a forwarder of this instead, and the transport
+/// drops the completion when no thread will run the exchange any more (see guardExecutor()).
+struct PendingExchange
+{
+  /// Set by whoever takes the completion: the forwarder, or the drop.
+  std::atomic<bool> taken {false};
+  ExchangeCompletion completion;
+  ::mcp::detail::CancelRegistration onDrop;
+
+  /// The completion for whoever comes first; an empty one for the other.
+  auto take() noexcept -> ExchangeCompletion
+  {
+    if (taken.exchange(true, std::memory_order_acq_rel))
+    {
+      return ExchangeCompletion {};
+    }
+    return std::move(completion);
+  }
+};
+
+}  // namespace
+
+/// Hands each exchange a forwarder of its completion (see PendingExchange). Once @p dropped is
+/// cancelled, the completions still pending are dropped on the cancelling thread: their
+/// operations end, and let go of what they hold.
+static auto guardExecutor(ClientAccess::AsyncRequestExecutor executor, Running running, ::mcp::detail::CancelToken dropped) -> ClientAccess::AsyncRequestExecutor
+{
+  return [executor = std::move(executor), running = std::move(running), dropped = std::move(dropped)](http::ServerRequest request, ExchangeCompletion completion) -> void
   {
     if (request.method != http::ServerRequestMethod::kDelete && !running->load(std::memory_order_acquire))
     {
-      completion.fail(
-        ::mcp::detail::Completion<http::ServerResponse>::Error::failed(std::string(kStoppedError), std::make_exception_ptr(std::runtime_error(std::string(kStoppedError)))));
+      completion.fail(ExchangeCompletion::Error::failed(std::string(kStoppedError), std::make_exception_ptr(std::runtime_error(std::string(kStoppedError)))));
       return;
     }
 
-    executor(std::move(request), std::move(completion));
+    const auto pending = std::make_shared<PendingExchange>();
+    pending->completion = std::move(completion);
+    pending->onDrop = dropped.subscribeInline(
+      [weakPending = std::weak_ptr<PendingExchange>(pending)]() -> void
+      {
+        if (const std::shared_ptr<PendingExchange> held = weakPending.lock())
+        {
+          static_cast<void>(held->take());
+        }
+      });
+    executor(std::move(request),
+             ExchangeCompletion(boost::asio::any_io_executor {},
+                                [pending](ExchangeCompletion::Result result) -> void
+                                {
+                                  pending->onDrop.release();
+                                  if (ExchangeCompletion kept = pending->take(); kept)
+                                  {
+                                    kept(std::move(result));
+                                  }
+                                }));
   };
 }
 
@@ -123,7 +176,7 @@ public:
     , runtime_(config.runtime != nullptr ? config.runtime : runtime::Runtime::shared())
     , inboundMessageHandler_(config.inboundMessageHandler)
     , handlerStrand_(config.inboundMessageHandlerMayBlock ? std::optional<HandlerStrand>(boost::asio::make_strand(runtime_->handlerExecutor())) : std::nullopt)
-    , client_(makeClient(std::move(config), runtime_, running_))
+    , client_(makeClient(std::move(config), runtime_, running_, dropExchanges_.token()))
   {
   }
 
@@ -132,7 +185,13 @@ public:
   StreamableHttpClientTransport(StreamableHttpClientTransport &&) = delete;
   auto operator=(StreamableHttpClientTransport &&) -> StreamableHttpClientTransport & = delete;
 
-  ~StreamableHttpClientTransport() noexcept override { stop(); }
+  /// The exchanges still in flight hold forwarders only: what their completions hold goes with
+  /// the transport, also when no thread runs those exchanges any more (see PendingExchange).
+  ~StreamableHttpClientTransport() noexcept override
+  {
+    stop();
+    dropExchanges_.cancel();
+  }
 
   auto attach(std::weak_ptr<Session> session) -> void override { static_cast<void>(session); }
 
@@ -201,6 +260,12 @@ public:
     // Ends every operation in flight, before or after its response headers, and forgets the
     // request ids that were cancelled early; also when the transport did not run.
     client_.closeLiveStreams();
+    // No thread runs an exchange of a runtime that has shut down: the operations of those still
+    // in flight end here, and let go of what they hold (see PendingExchange).
+    if (runtime_->isShutdown())
+    {
+      dropExchanges_.cancel();
+    }
     if (ending == nullptr)
     {
       return true;
@@ -496,7 +561,10 @@ private:
     return std::chrono::milliseconds(limit > 0 ? limit : std::numeric_limits<std::uint32_t>::max());
   }
 
-  static auto makeClient(detail::HttpClientTransportConfig config, const std::shared_ptr<runtime::Runtime> &runtime, const Running &running) -> http::StreamableHttpClient
+  static auto makeClient(detail::HttpClientTransportConfig config,
+                         const std::shared_ptr<runtime::Runtime> &runtime,
+                         const Running &running,
+                         const ::mcp::detail::CancelToken &dropExchanges) -> http::StreamableHttpClient
   {
     // The transport hands live messages over itself (send(), asyncSend()), inside a frame of its run.
     config.options.liveMessageHandler = nullptr;
@@ -507,7 +575,7 @@ private:
       {
         onWaitingThread = guardExecutor(std::move(config.requestExecutor), running);
       }
-      return ClientAccess::make(std::move(config.options), guardExecutor(std::move(config.asyncRequestExecutor), running), std::move(onWaitingThread), runtime);
+      return ClientAccess::make(std::move(config.options), guardExecutor(std::move(config.asyncRequestExecutor), running, dropExchanges), std::move(onWaitingThread), runtime);
     }
 
     if (!config.requestExecutor)
@@ -867,6 +935,9 @@ private:
   std::shared_ptr<runtime::Runtime> runtime_;
   /// Shared with the executor of the client, which the operations in flight keep alive.
   Running running_ = std::make_shared<std::atomic<bool>>(false);
+  /// Cancelled once the completions of the exchanges in flight are to be dropped (see
+  /// guardExecutor()): when the transport stops after its runtime has shut down, or ends.
+  ::mcp::detail::CancelSource dropExchanges_;
   mutable std::mutex mutex_;
   /// Null while the transport does not run. Guarded by mutex_.
   std::shared_ptr<Run> run_;

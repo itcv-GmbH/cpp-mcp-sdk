@@ -188,6 +188,17 @@ struct StdioServerRunner::Impl
     }
   }
 
+  /// G-77: the destructor's teardown, also that of the state a move assignment replaces: stops
+  /// the run, ends the held server's work and waits (bounded) for a run() on another thread to
+  /// end. A call on the read thread itself excludes run()'s own frame and returns at once; the
+  /// core then outlives the handle through run()'s shared reference and destructs there.
+  auto shutDown() noexcept -> void
+  {
+    requestStop();
+    cancelServerWork();
+    static_cast<void>(runScope.join(kRunJoinLimit));
+  }
+
   /// Subscriptions: long-lived `subscriptions/listen` handling that never
   /// blocks the input loop (the listen request stays open until cancelled or
   /// closed by the server; the ack is written synchronously and fan-out
@@ -260,21 +271,28 @@ StdioServerRunner::StdioServerRunner(ServerFactory serverFactory, StdioServerRun
 
 StdioServerRunner::~StdioServerRunner()
 {
-  // G-77: stop the core, end its in-flight work, and wait (bounded) for run() to end, with the
-  // scope's frame-chain self-join exemption: a drop on the read thread itself excludes its own
-  // frame and returns at once - the core outlives the handle through run()'s shared reference
-  // and destructs there when run() returns.
   if (impl_ != nullptr)
   {
-    impl_->requestStop();
-    impl_->cancelServerWork();
-    static_cast<void>(impl_->runScope.join(kRunJoinLimit));
+    impl_->shutDown();
   }
 }
 
 StdioServerRunner::StdioServerRunner(StdioServerRunner &&other) noexcept = default;
 
-auto StdioServerRunner::operator=(StdioServerRunner &&other) noexcept -> StdioServerRunner & = default;
+auto StdioServerRunner::operator=(StdioServerRunner &&other) noexcept -> StdioServerRunner &
+{
+  if (this != &other)
+  {
+    // The replaced state shuts down as the destructor would shut it down: a run() of it on
+    // another thread would otherwise keep reading and serving with no handle left to stop it.
+    if (impl_ != nullptr)
+    {
+      impl_->shutDown();
+    }
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
 
 #ifndef _WIN32
 namespace

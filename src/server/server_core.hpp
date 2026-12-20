@@ -258,6 +258,9 @@ private:
 
   std::shared_ptr<lifecycle::Session> session_;
   ServerConfiguration configuration_;
+  /// The server's one runtime (ServerConfiguration::runtime): its request handlers, task work and
+  /// ordered callbacks. Declared before router_, which is built on it.
+  std::shared_ptr<runtime::Runtime> runtime_;
   jsonrpc::Router router_;
   mutable std::mutex utilityMutex_;
   mutable std::mutex toolsMutex_;
@@ -272,8 +275,6 @@ private:
   std::shared_ptr<TaskStatusObserverState> taskStatusObserverState_;
   std::shared_ptr<util::TaskReceiver> taskReceiver_;
   LogLevel logLevel_ = LogLevel::kDebug;
-
-  std::shared_ptr<runtime::Runtime> runtime_;
 
   /// Modern `subscriptions/listen` bookkeeping (streaming change
   /// notifications for 2026-07-28+ peers).

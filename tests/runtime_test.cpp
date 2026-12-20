@@ -1,5 +1,6 @@
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -24,6 +25,9 @@
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
+#  include <cstdio>
+#  include <cwchar>
+
 #  include <windows.h>
 
 #  include <process.h>
@@ -102,6 +106,43 @@ auto childEnvWithoutReportKeys() -> std::vector<char *>
   envp.push_back(nullptr);
   return envp;
 }
+#else
+/// The environment of this process without the keys of childEnvWithoutReportKeys, for _wspawnve. The
+/// wide block is read because GetEnvironmentStringsA is declared only when UNICODE is not defined.
+auto childEnvironmentWithoutReportKeys() -> std::vector<std::wstring>
+{
+  static const wchar_t *const drop[] = {L"BAZEL_TEST", L"XML_OUTPUT_FILE"};
+  wchar_t *const block = ::GetEnvironmentStringsW();
+  REQUIRE(block != nullptr);
+  std::vector<std::wstring> entries;
+  // The block is a sequence of NAME=VALUE strings, each ended by a null, and an empty string after the last.
+  for (const wchar_t *entry = block; *entry != L'\0'; entry += std::wcslen(entry) + 1)
+  {
+    const std::wstring_view name {entry};
+    bool dropped = false;
+    for (const wchar_t *key : drop)
+    {
+      const std::size_t keyLength = std::wcslen(key);
+      // Environment variable names are case-insensitive on Windows.
+      if (name.size() > keyLength && name[keyLength] == L'=' && ::_wcsnicmp(entry, key, keyLength) == 0)
+      {
+        dropped = true;
+        break;
+      }
+    }
+    if (!dropped)
+    {
+      entries.emplace_back(name);
+    }
+  }
+  static_cast<void>(::FreeEnvironmentStringsW(block));
+  return entries;
+}
+
+/// The exit code TerminateProcess gives a child that ran past its limit.
+constexpr UINT kKilledChildExitCode = 1;
+/// How long a child may take to end once TerminateProcess has started its termination.
+constexpr DWORD kKilledChildEndsMilliseconds = 30000;
 #endif
 
 /// How long a child process may run before it is killed.
@@ -123,27 +164,54 @@ auto runChild(const char *tagSelector, std::chrono::seconds limit = kChildLimit)
 {
   ChildOutcome outcome;
 #if defined(_WIN32)
-  // With _P_NOWAIT, _spawnv returns the child's process handle
-  // (https://learn.microsoft.com/cpp/c-runtime-library/reference/spawnv-wspawnv). The wait for it
-  // has a limit (https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject);
-  // a child still running then is ended
-  // (https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess).
-  // _cwait takes the exit status and closes the handle
-  // (https://learn.microsoft.com/cpp/c-runtime-library/reference/cwait).
-  const char *const args[] = {MCP_TEST_RUNTIME_SELF_PATH, tagSelector, nullptr};
-  const intptr_t process = ::_spawnv(_P_NOWAIT, MCP_TEST_RUNTIME_SELF_PATH, args);
+  // _wspawnve with _P_NOWAIT returns the child's process handle, owned by this process until _cwait
+  // closes it; the e variant gives the child the environment above instead of this process's
+  // (https://learn.microsoft.com/cpp/c-runtime-library/spawn-wspawn-functions). The _spawn functions
+  // join the arguments with spaces and do not quote them, so a path with a space would reach the child
+  // as several arguments: the path is quoted (a Windows path holds no quote); a tag selector holds no
+  // space. The same page requires every stream to be flushed before the call.
+  const std::wstring program = L"" MCP_TEST_RUNTIME_SELF_PATH;
+  const std::wstring quotedProgram = L"\"" + program + L"\"";
+  const std::string_view selector {tagSelector};
+  const std::wstring wideSelector(selector.begin(), selector.end());
+  const wchar_t *const args[] = {quotedProgram.c_str(), wideSelector.c_str(), nullptr};
+  const std::vector<std::wstring> environment = childEnvironmentWithoutReportKeys();
+  std::vector<const wchar_t *> envp;
+  envp.reserve(environment.size() + 1);
+  for (const std::wstring &entry : environment)
+  {
+    envp.push_back(entry.c_str());
+  }
+  envp.push_back(nullptr);
+  static_cast<void>(std::fflush(nullptr));
+  const intptr_t process = ::_wspawnve(_P_NOWAIT, program.c_str(), args, envp.data());
   REQUIRE(process != -1);
   const auto handle = reinterpret_cast<HANDLE>(process);
+  // WAIT_TIMEOUT and WAIT_FAILED both end the child below
+  // (https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject).
   const auto limitMilliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(limit).count();
   outcome.finished = ::WaitForSingleObject(handle, static_cast<DWORD>(limitMilliseconds)) == WAIT_OBJECT_0;
   if (!outcome.finished)
   {
-    static_cast<void>(::TerminateProcess(handle, 1));
+    // TerminateProcess only starts the termination, and a process with pending I/O ends once that I/O
+    // is completed or cancelled; it has ended when its handle is signalled
+    // (https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess).
+    // It fails with ERROR_ACCESS_DENIED for a child that ended after the wait above: then the wait
+    // below returns at once.
+    static_cast<void>(::TerminateProcess(handle, kKilledChildExitCode));
+    if (::WaitForSingleObject(handle, kKilledChildEndsMilliseconds) != WAIT_OBJECT_0)
+    {
+      static_cast<void>(::CloseHandle(handle));
+      FAIL("the child did not end within " << kKilledChildEndsMilliseconds << " ms of TerminateProcess");
+    }
   }
+  // The child has ended: _cwait returns at once with its exit code (the value GetExitCodeProcess reports,
+  // 3 after abort) and closes the handle (https://learn.microsoft.com/cpp/c-runtime-library/reference/cwait).
   int status = -1;
-  static_cast<void>(::_cwait(&status, process, _WAIT_CHILD));
+  const intptr_t waited = ::_cwait(&status, process, _WAIT_CHILD);
   if (outcome.finished)
   {
+    REQUIRE(waited == process);
     outcome.code = status;
   }
   return outcome;
@@ -181,6 +249,11 @@ auto runChild(const char *tagSelector, std::chrono::seconds limit = kChildLimit)
       continue;
     }
     const ssize_t count = ::read(pipeEnds[0], buffer.data(), buffer.size());
+    if (count < 0 && errno == EINTR)
+    {
+      // A signal interrupted the read; the pipe is still open.
+      continue;
+    }
     if (count <= 0)
     {
       break;
@@ -190,16 +263,30 @@ auto runChild(const char *tagSelector, std::chrono::seconds limit = kChildLimit)
   static_cast<void>(::close(pipeEnds[0]));
 
   int status = 0;
-  if (std::chrono::steady_clock::now() >= deadline && ::waitpid(pid, &status, WNOHANG) != pid)
+  pid_t waited = 0;
+  if (std::chrono::steady_clock::now() >= deadline)
   {
-    static_cast<void>(::kill(pid, SIGKILL));
-    static_cast<void>(::waitpid(pid, &status, 0));
-    return outcome;
+    // A child that ended at its limit is reaped here, and its status is its outcome.
+    waited = ::waitpid(pid, &status, WNOHANG);
+    if (waited != pid)
+    {
+      static_cast<void>(::kill(pid, SIGKILL));
+      static_cast<void>(::waitpid(pid, &status, 0));
+      return outcome;
+    }
   }
-  // The pipe closed: the child has exited or is exiting.
-  if (::waitpid(pid, &status, 0) != pid)
+  else
   {
-    return outcome;
+    // The pipe closed: the child has exited or is exiting.
+    waited = ::waitpid(pid, &status, 0);
+    while (waited == -1 && errno == EINTR)
+    {
+      waited = ::waitpid(pid, &status, 0);
+    }
+    if (waited != pid)
+    {
+      return outcome;
+    }
   }
   outcome.finished = true;
   outcome.code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
@@ -215,6 +302,13 @@ auto requireChildSucceeds(const char *tagSelector, std::chrono::seconds limit = 
   REQUIRE(child.finished);
   REQUIRE(child.code == 0);
 }
+
+/// The exit status of the child that ends at once.
+constexpr int kPromptChildStatus = 42;
+/// How long the child that outlives its limit would run on its own.
+constexpr std::chrono::seconds kSleepingChildRuns {120};
+/// The limit that child outlives.
+constexpr std::chrono::seconds kSleepingChildLimit {1};
 
 /// How long a child whose call a shut-down runtime must end at once may run.
 constexpr std::chrono::seconds kRefusalChildLimit {60};
@@ -947,6 +1041,167 @@ TEST_CASE("runtime: an asynchronous HTTP exchange in flight when its runtime shu
   CHECK(delivery->thread == std::this_thread::get_id());
 }
 
+namespace
+{
+
+/// How long a shutdown that ends what waits for it may take.
+constexpr std::chrono::seconds kShutdownReturns {5};
+/// How long the handler below waits for its reply: longer than kShutdownReturns, so a shutdown
+/// that waits for the handler instead of ending its request misses that bound.
+constexpr std::chrono::seconds kHandlerWaitsForReply {10};
+constexpr std::string_view kRuntimeShutdownMessage = "Runtime shut down before response was received.";
+
+auto messageOf(const mcp::jsonrpc::Response &response) -> std::string
+{
+  const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&response);
+  return error != nullptr ? error->error.message : std::string();
+}
+
+}  // namespace
+
+// A request handler of a router waits for the answer to a request it sent through that router,
+// and the peer never answers. The runtime's shutdown joins the handler thread: it returns only
+// because it ends that request first, and the handler's own request is answered.
+TEST_CASE("runtime: shutdown() returns while a handler waits for the answer to a request its router sent", "[concurrency][cm]")
+{
+  struct HandlerProbe
+  {
+    std::promise<void> waiting;
+    std::once_flag waitingOnce;
+    std::mutex mutex;
+    bool replyEnded = false;
+    std::string replyError;
+    std::optional<mcp::jsonrpc::Response> answer;
+  };
+  const auto probe = std::make_shared<HandlerProbe>();
+  std::future<void> handlerWaiting = probe->waiting.get_future();
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = smallRuntime();
+  mcp::jsonrpc::RouterOptions options;
+  options.runtime = runtime;
+  mcp::jsonrpc::Router router(options);
+  // The peer never answers.
+  router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+  mcp::jsonrpc::Router *const routerPtr = &router;
+  router.registerRequestHandler("test/ask",
+                                [routerPtr, probe](const mcp::jsonrpc::RequestContext &context, const mcp::jsonrpc::Request &request) -> std::future<mcp::jsonrpc::Response>
+                                {
+                                  mcp::jsonrpc::Request question;
+                                  question.id = std::int64_t {100};
+                                  question.method = "test/silent";
+                                  std::future<mcp::jsonrpc::Response> reply = routerPtr->sendRequest(context, std::move(question));
+                                  std::call_once(probe->waitingOnce, [&probe]() -> void { probe->waiting.set_value(); });
+                                  if (reply.wait_for(kHandlerWaitsForReply) == std::future_status::ready)
+                                  {
+                                    const mcp::jsonrpc::Response replied = reply.get();
+                                    const std::scoped_lock lock(probe->mutex);
+                                    probe->replyEnded = true;
+                                    probe->replyError = messageOf(replied);
+                                  }
+                                  mcp::jsonrpc::SuccessResponse success;
+                                  success.id = request.id;
+                                  success.result = mcp::jsonrpc::JsonValue::object();
+                                  std::promise<mcp::jsonrpc::Response> answer;
+                                  answer.set_value(mcp::jsonrpc::Response {std::move(success)});
+                                  return answer.get_future();
+                                });
+
+  mcp::jsonrpc::Request ask;
+  ask.id = std::int64_t {1};
+  ask.method = "test/ask";
+  router.dispatchInbound(mcp::jsonrpc::RequestContext {},
+                         ask,
+                         mcp::detail::Completion<mcp::jsonrpc::Response>(
+                           [probe](mcp::detail::Completion<mcp::jsonrpc::Response>::Result result) -> void
+                           {
+                             const std::scoped_lock lock(probe->mutex);
+                             if (auto *response = std::get_if<mcp::jsonrpc::Response>(&result); response != nullptr)
+                             {
+                               probe->answer = std::move(*response);
+                             }
+                           }));
+  REQUIRE(handlerWaiting.wait_for(kRequestArrives) == std::future_status::ready);
+
+  const auto shutdownReturned = std::make_shared<std::promise<void>>();
+  std::future<void> returned = shutdownReturned->get_future();
+  std::thread shutdown(
+    [runtime, shutdownReturned]() -> void
+    {
+      runtime->shutdown();
+      shutdownReturned->set_value();
+    });
+  const bool returnedInTime = returned.wait_for(kShutdownReturns) == std::future_status::ready;
+  shutdown.join();
+
+  CHECK(returnedInTime);
+  router.stop();
+  const std::scoped_lock lock(probe->mutex);
+  CHECK(probe->replyEnded);
+  CHECK(probe->replyError == kRuntimeShutdownMessage);
+  // The handler returned, and its answer is the one its request got.
+  REQUIRE(probe->answer.has_value());
+  CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(*probe->answer));
+}
+
+// A client over the loopback interface whose peer never answers: the initialize request is in
+// flight, with its HTTP exchange, when the client's runtime shuts down. Its future is ready when
+// shutdown() returns, and the client's stop() afterwards returns. The exchange stays in the
+// runtime's stopped I/O context, which ends only with the runtime: it holds nothing that keeps
+// the client or the runtime alive once the application has let go of both.
+TEST_CASE("runtime: a client request over HTTP in flight when the client's runtime shuts down ends and stop() afterwards returns", "[concurrency][cm]")
+{
+  SilentPeer peer;
+  std::shared_ptr<mcp::runtime::Runtime> runtime = smallRuntime();
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  std::shared_ptr<mcp::client::Client> client = mcp::client::Client::create(sessionOptions);
+  REQUIRE(client != nullptr);
+  mcp::transport::http::HttpClientOptions httpOptions;
+  httpOptions.endpointUrl = peer.endpointUrl();
+  client->connectHttp(httpOptions);
+  client->start();
+
+  std::future<mcp::jsonrpc::Response> initialized = client->initialize();
+  REQUIRE(peer.waitForRequests(1));
+  REQUIRE(initialized.wait_for(std::chrono::milliseconds {0}) == std::future_status::timeout);
+
+  runtime->shutdown();
+
+  const bool ready = initialized.wait_for(std::chrono::milliseconds {0}) == std::future_status::ready;
+  const auto stopped = std::make_shared<std::promise<void>>();
+  std::future<void> stopReturned = stopped->get_future();
+  std::thread stopper(
+    [client, stopped]() -> void
+    {
+      client->stop();
+      stopped->set_value();
+    });
+  const bool stopInTime = stopReturned.wait_for(kShutdownReturns) == std::future_status::ready;
+  if (!stopInTime)
+  {
+    stopper.detach();
+    FAIL("Client::stop() did not return after the client's runtime shut down");
+  }
+  stopper.join();
+
+  REQUIRE(ready);
+  CHECK(messageOf(initialized.get()) == kRuntimeShutdownMessage);
+
+  const std::weak_ptr<mcp::lifecycle::Session> sessionAlive = client->session();
+  const std::weak_ptr<mcp::runtime::Runtime> runtimeAlive = runtime;
+  client.reset();
+  runtime.reset();
+  sessionOptions.runtime.reset();
+  const auto released = [&sessionAlive, &runtimeAlive]() -> bool { return sessionAlive.expired() && runtimeAlive.expired(); };
+  const auto releaseBound = std::chrono::steady_clock::now() + kShutdownReturns;
+  while (!released() && std::chrono::steady_clock::now() < releaseBound)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds {1});
+  }
+  CHECK(sessionAlive.expired());
+  CHECK(runtimeAlive.expired());
+}
+
 TEST_CASE("runtime: runOne on a manual runtime runs exactly one callable", "[concurrency][cm][CM-P-007]")
 {
   auto runtime = mcp::runtime::Runtime::manual();
@@ -993,6 +1248,36 @@ TEST_CASE("runtime: the shared runtime is shut down at process exit with work pe
 TEST_CASE("runtime: exit from a handler thread ends the process with status 0", "[concurrency][cm][CM-P-010]")
 {
   requireChildSucceeds("[cm-runtime-child-exit]");
+}
+
+TEST_CASE("[cm-runtime-child-prompt-status]", "[.][cm-runtime-child-prompt-status]")
+{
+  std::_Exit(kPromptChildStatus);
+}
+
+TEST_CASE("[cm-runtime-child-outlives-limit]", "[.][cm-runtime-child-outlives-limit]")
+{
+  std::this_thread::sleep_for(kSleepingChildRuns);
+}
+
+TEST_CASE("runtime test helper: a child is waited for up to its limit and ended once the limit has passed", "[concurrency][cm]")
+{
+  // Both branches of runChild on every platform, the end of a child at its limit included: the
+  // Windows branch of that path ran nowhere else.
+  const ChildOutcome prompt = runChild("[cm-runtime-child-prompt-status]");
+  INFO("prompt child output:\n" << prompt.output);
+  REQUIRE(prompt.finished);
+  CHECK(prompt.code == kPromptChildStatus);
+
+  const auto started = std::chrono::steady_clock::now();
+  const ChildOutcome sleeping = runChild("[cm-runtime-child-outlives-limit]", kSleepingChildLimit);
+  const auto returnedAfter = std::chrono::steady_clock::now() - started;
+  INFO("sleeping child output:\n" << sleeping.output);
+  CHECK_FALSE(sleeping.finished);
+  CHECK(sleeping.code == -1);
+  // runChild returns only once its child has ended; long before the child would have ended on its
+  // own, so the helper ended it.
+  CHECK(returnedAfter < kSleepingChildRuns / 2);
 }
 
 TEST_CASE("runtime: the last reference to a private runtime is dropped on one of its own threads", "[concurrency][cm][CM-P-011]")

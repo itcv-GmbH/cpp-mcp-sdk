@@ -51,7 +51,8 @@ public:
   auto operator=(const StdioServerRunner &) -> StdioServerRunner & = delete;
   /// The moved-to runner carries on with the other runner's state. The moved-from runner is
   /// left empty: stop() and its destructor do nothing, run() and options() throw
-  /// std::logic_error.
+  /// std::logic_error. Move assignment first shuts down the assigned-to runner as its destructor
+  /// would: it is stopped, and a run() of it on another thread is waited for (at most one second).
   StdioServerRunner(StdioServerRunner &&other) noexcept;
   auto operator=(StdioServerRunner &&other) noexcept -> StdioServerRunner &;
 

@@ -28,12 +28,22 @@ struct RuntimeIoAccess
   /// runtime, which has no context of its own. A shutdown() called on any other thread waits
   /// until the runtime's worker threads are joined.
   [[nodiscard]] static auto runningInOwnThread(const Runtime &runtime) noexcept -> bool;
+  /// True for a runtime made by Runtime::adopt(): its executors and the threads that run them
+  /// are the application's, and its shutdown stops none of them.
+  [[nodiscard]] static auto isAdopted(const Runtime &runtime) noexcept -> bool;
 
   /// Cancelled by the runtime's shutdown() on the thread that calls it (also one of the runtime's
   /// own threads), once the runtime's own contexts are stopped (an adopted runtime has none) and
   /// before its threads are joined; a registration made after that runs at once. For what waits
   /// for work that the runtime's threads will no longer do.
   [[nodiscard]] static auto shutdownToken(const Runtime &runtime) noexcept -> ::mcp::detail::CancelToken;
+
+  /// True while the calling thread is inside the runtime's shutdown(), the destructor's
+  /// included, or drains the work a shutdown left queued (on a manual runtime: in poll() or
+  /// runOne() once it is shut down). What a shutdown ends is completed on that thread: it
+  /// completes futures and the SDK's own completions there, and leaves callbacks of the
+  /// application queued for the next thread that drains them.
+  [[nodiscard]] static auto runningInShutdown(const Runtime &runtime) noexcept -> bool;
 
   /// Hands @p lookup, a system resolver call that blocks its thread until the query ends, to an
   /// idle one of the runtime's kLookupThreads lookup threads, which run nothing else and start

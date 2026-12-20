@@ -26,6 +26,20 @@ namespace mcp::server
  * work on the runtime its own configuration names, side by side by default. A closed or
  * evicted session's server is stopped without a wait on the thread that closed it. What
  * stop() and the destructor guarantee is described at stop().
+ *
+ * The stateless server, which serves the requests and notifications of the stateless protocol
+ * revision, is built by the factory on the thread of the first stateless message; no other
+ * thread waits for it. The messages that arrive meanwhile wait, at most 1024 notifications among
+ * them (the next one is refused with HTTP 400), and are handed to the server in the order they
+ * arrived, after the first: a request is dispatched at once, a notification is posted to the
+ * handler executor, where its handler runs. With more than one handler thread their handlers then
+ * run side by side; with jsonrpc::HandlerConcurrency::kSerial the request handlers run one at a
+ * time in the order the requests were handed on, and a notification's handler is not ordered
+ * with them. A build that fails calls the factory once: the first message fails with it (a
+ * request is answered with an error, a notification refused with HTTP 400), each waiting request
+ * is answered with an error, each waiting notification is reported to the error reporter and
+ * dropped, and the next message that arrives starts a new build. Once stop() has begun no waiting
+ * message reaches the server.
  */
 class MCP_SDK_EXPORT StreamableHttpServerRunner final
 {
@@ -55,9 +69,11 @@ public:
   /// runner; one made from inside the runner's work (as listed at stop())
   /// while a stop() is in progress throws std::logic_error instead, because
   /// that stop() waits for the work it is made from. One made on any other
-  /// thread of the runtime throws std::runtime_error once the runtime is shut
-  /// down, because that stop() then waits until the runtime's threads are
-  /// joined. A start() while the runner runs does nothing.
+  /// thread of the runtime, or inside the runtime's shutdown() (in code the
+  /// shutdown runs or in an object it destroys), throws std::runtime_error once
+  /// the runtime is shut down, because that stop() then waits until the
+  /// runtime's threads are joined or for that shutdown(). A start() while the
+  /// runner runs does nothing.
   auto start() -> void;
   /// Stops the runner: its transport accepts no connection any more, the tasks
   /// of its servers are cancelled and their outbound requests end, a request
@@ -82,7 +98,9 @@ public:
   /// answers that nothing delivers any more (see
   /// transport::http::HttpServerRuntime::stop()), and one made on a thread of
   /// the runtime while another stop() is in progress returns once the runtime
-  /// is shut down, because that one then waits for its thread.
+  /// is shut down, because that one then waits for its thread; so does one made
+  /// inside the runtime's shutdown() (in code the shutdown runs or in an object
+  /// it destroys), because that one then waits for that shutdown().
   auto stop() noexcept -> void;
   [[nodiscard]] auto isRunning() const noexcept -> bool;
   [[nodiscard]] auto localPort() const noexcept -> std::uint16_t;

@@ -753,6 +753,14 @@ auto Client::Core::settleProbe(const std::exception_ptr &failure) -> void
       resolved = false;
       verdict.outcome = ProbeGateOutcome::kTransportNotRunning;
     }
+    else if (runtime_->isShutdown())
+    {
+      // The shutdown of the client's runtime ended the probe, whether as an error response of
+      // the router or as a failed send: that says nothing about the peer either. The era stays
+      // unresolved, and the calls that waited go on: the router refuses their requests with the
+      // error of the shutdown.
+      resolved = false;
+    }
     else
     {
       // Legacy or unreachable peer: fall back to the initialize handshake

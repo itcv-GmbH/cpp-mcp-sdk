@@ -383,6 +383,7 @@ TEST_CASE("http runner: no server factory, request, notification or tool handler
   runtimeOptions.handlerThreads = 2;
   runtimeOptions.blockingThreads = 1;
   const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeOptions);
+  const cm_support::ShutDownOnExit<mcp::runtime::Runtime> shutDownOnExit(runtime);
   // The runtime has one I/O thread: this is it.
   const std::thread::id ioThread = threadOf(runtime->ioExecutor());
 
@@ -464,6 +465,7 @@ TEST_CASE("http runner: a tool handler blocked on its client's reply delays no o
   runtimeOptions.handlerThreads = 2;
   runtimeOptions.blockingThreads = 1;
   const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeOptions);
+  const cm_support::ShutDownOnExit<mcp::runtime::Runtime> shutDownOnExit(runtime);
 
   const auto askReturned = std::make_shared<std::atomic<bool>>(false);
   mcp::server::StreamableHttpServerRunner runner(

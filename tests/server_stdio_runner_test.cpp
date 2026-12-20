@@ -1047,6 +1047,24 @@ TEST_CASE("StdioServerRunner: stop() of a moved-from runner does nothing and the
   CHECK(std::get<mcp::jsonrpc::SuccessResponse>(message).id == mcp::jsonrpc::RequestId {std::int64_t {1}});
 }
 
+TEST_CASE("StdioServerRunner: move assignment to itself leaves the runner serving", "[server][stdio_runner]")
+{
+  mcp::server::StdioServerRunner runner(createMinimalServer);
+  mcp::server::StdioServerRunner &sameRunner = runner;
+  runner = std::move(sameRunner);
+
+  std::istringstream input(makeInitializeRequestJson() + '\n');
+  std::ostringstream output;
+  std::ostringstream errors;
+  runner.run(input, output, errors);
+
+  const std::string outputText = output.str();
+  REQUIRE_FALSE(outputText.empty());
+  const auto message = mcp::jsonrpc::parseMessage(outputText);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(message));
+  CHECK(std::get<mcp::jsonrpc::SuccessResponse>(message).id == mcp::jsonrpc::RequestId {std::int64_t {1}});
+}
+
 TEST_CASE("StdioServerRunner: run() of a moved-from runner throws std::logic_error and reads nothing", "[server][stdio_runner]")
 {
   std::atomic<int> serversBuilt {0};

@@ -42,10 +42,18 @@ and how a lane run turns into an evidence record.
   `mcp_sdk_conformance_official_server_tasks-lifecycle` or
   `mcp_sdk_conformance_official_client_auth_client-credentials-jwt`). `make_evidence.py`
   also accepts `conformance:<leg>:<scenario>` (with `<leg>` one of `server`, `client` or
-  `authorization-server`) when resolving directly from conformance runner directories.
+  `authorization-server`) when resolving directly from conformance runner directories. The
+  scenarios of the lanes whose results are not test cases name what proves them instead:
+  `policy:<check>` (L7, a named check of `check_concurrency_policy.py --record`),
+  `soak:<label>` (L8) and `bench:<check>` (L9); see "Lanes whose results are not test cases".
 - `case`: the Catch2 test case title, exactly as Catch2 reports it (`SCENARIO("x")` is
   `Scenario: x`). Required on `L1` and `L2`; omitted for scenarios whose result is the whole
-  CTest test or a conformance directory entry.
+  CTest test or a conformance directory entry. A `policy:`, `soak:` or `bench:` scenario keeps
+  its statement here; it is not looked up.
+- `lane_kind` (`L8` and `L9` only, and required there unless planned): `"milestone"`. These lanes
+  run at milestone gates, not per push (concurrency plan, section 9.1 and the amendment of
+  section 17); the gate verifies such a scenario only when a record of its lane exists for the
+  commit.
 - `state` (optional): absent means active, the test exists and must pass. `"prefix"`: the test
   exists and asserts the behaviour a later fix delivers, and it does not pass on today's code
   (it fails, crashes or times out). `"planned"`: the id is reserved and there is no test yet;
@@ -68,6 +76,8 @@ that packages do not edit a shared file.
 and prints one line per problem when:
 
 - a registry file or entry is malformed, or an id is malformed or duplicated;
+- `lane_kind` is not `"milestone"`, is set on a lane other than `L8` or `L9`, or an `L8`/`L9`
+  scenario that is not planned lacks it;
 - an `L1`/`L2` scenario that is not planned has its tag on no Catch2 test case (comments do
   not count), on more than one, the tagged case has a different title, or `test` is not
   declared in a `tests/**/CMakeLists.txt`;
@@ -87,6 +97,11 @@ and prints one line per problem when:
   - a record names a scenario that is not in the registry;
   - with `--require-prefix-evidence` as well: a prefix scenario has no `fail`, `crash` or
     `timeout` result for that commit (`not-run` and `skipped` show nothing).
+
+  A milestone scenario (`lane_kind`) whose lane has no record for the commit is not a problem:
+  the gate prints `NOTICE: lane L8 runs at milestone gates and has no record for commit ...`
+  (not run, neither a pass nor a failure). Once a record of its lane exists, the rules above
+  apply to it unchanged.
 
 ```sh
 python3 tools/checks/check_extension_scenarios.py
@@ -159,6 +174,45 @@ Registered L5 scenarios bind their CTest test names (`mcp_sdk_conformance_offici
 `make_evidence.py` also supports scenarios whose `test` is `conformance:<leg>:<scenario>`:
 pass the conformance runner's `-o <dir>` as `--conformance` (`fail` if any check is
 `FAILURE`, `pass` if none failed and at least one is `SUCCESS`, `skipped` otherwise).
+
+### Lanes whose results are not test cases (L7, L8, L9)
+
+`make_evidence.py` and `collect_ci_evidence.py` resolve these scenarios from inputs that lane
+metadata names next to `ctest_junit` (`write-meta` flags in brackets):
+
+| Lane | Scenario `test` | Input | Passes when |
+|---|---|---|---|
+| L7 | `policy:record-equals-target` | the record of `check_concurrency_policy.py --record` (`--policy`) | every count of the record equals its allow-list entry, every match has one, and every entry is labelled `keep` |
+| L7 | `policy:this-capture-listed` | same | the same for `this_capture` alone |
+| L7 | `policy:no-unapproved-entry` | same, written with `--against <allow-list at T0>` | no entry is new or raised against T0 without `approved_by`, except a move (`moved_from`) |
+| L8 | `soak:<label>` | the soak's `ctest --output-junit` (`--ctest-junit`), its `--repeat` count, the build's `MCP_SDK_SANITIZER` (read from `--build-dir`) | every test of the run carries `<label>` and passed (`--repeat until-fail:N` reports a test as failed once any run failed), N is at least 200, the sanitizer is `thread` |
+| L9 | `bench:no-failure` | records of `mcp_sdk_bench_roundtrip --out` (`--bench`) | every scenario of a full set ran and no background error was reported (the benchmark writes no record when a request failed) |
+| L9 | `bench:within-threshold` | the same and a baseline record (`--bench-baseline`) | both are full runs with the same `os`, `hardware_concurrency` and `build_type`, and at 64 concurrent requests each transport and method has at least 90 % of the baseline's throughput and at most 110 % of its median latency (decision D12) |
+
+`collect` prints why such a result failed, prefixed with the lane. The pipeline writes L7 in
+`lint:codebase-checks` (against the allow-list of the T0 commit `69bf20e2`). L8 and L9 have no
+job (plan section 17, amendment D29 d): at a milestone gate they run on the machine of the T0
+benchmark baseline, and their records join the pipeline's records of the same commit:
+
+```sh
+sha=$(git rev-parse HEAD)   # the commit of the pipeline whose evidence/ artifact is in evidence-$sha/
+# L8: the soak, a ThreadSanitizer build, scoped with -R to the concurrency binaries the milestone changed
+started=$(date -u +%FT%TZ)
+ctest --test-dir build/tsan -L concurrency -R '<binaries>' --repeat until-fail:200 --parallel 4 \
+  --output-junit "$PWD/build/soak/junit.xml"; rc=$?
+python3 tools/extensions/collect_ci_evidence.py write-meta --lane L8-soak-tsan-macos --out local-meta/L8.json \
+  --exit-code "$rc" --started-at "$started" --finished-at "$(date -u +%FT%TZ)" --build-dir build/tsan \
+  --repeat 200 --ctest-junit build/soak/junit.xml
+# L9: the full benchmark of a Release build with MCP_SDK_BENCHMARKS=ON, compared with the T0 record
+started=$(date -u +%FT%TZ)
+build/bench/tests/mcp_sdk_bench_roundtrip --out "build/bench/bench-$sha.json" --commit "$sha"; rc=$?
+python3 tools/extensions/collect_ci_evidence.py write-meta --lane L9-bench-macos --out local-meta/L9.json \
+  --exit-code "$rc" --started-at "$started" --finished-at "$(date -u +%FT%TZ)" --build-dir build/bench \
+  --bench "build/bench/bench-$sha.json" --bench-baseline <T0 baseline record>
+# Both records are added to the pipeline's, and the gate runs over all of them.
+python3 tools/extensions/collect_ci_evidence.py collect --meta-dir local-meta --out-dir "evidence-$sha" \
+  --commit "$sha" --host local --expected-lane L8-soak-tsan-macos --expected-lane L9-bench-macos
+```
 
 ### Pre-fix results: one process per case
 

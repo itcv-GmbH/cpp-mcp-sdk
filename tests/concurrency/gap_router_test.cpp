@@ -31,6 +31,7 @@
 #  include <unistd.h>
 #endif
 
+#include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -1257,4 +1258,823 @@ TEST_CASE("router: a request whose queued handler start never runs is answered b
     INFO("error response: " << errorMessage(response));
     CHECK_FALSE(isSuccess(response));
   }
+}
+
+// ---- Outbound requests in flight when the runtime shuts down ----------------------------------
+
+namespace
+{
+
+constexpr std::string_view kRuntimeShutdownMessage = "Runtime shut down before response was received.";
+constexpr std::string_view kSilentMethod = "gap/silent";
+/// A request timeout that does not expire while a case runs.
+constexpr std::chrono::hours kNeverExpires {1};
+/// Rounds of the race between a response and the runtime's shutdown.
+constexpr int kResponseRaceRounds = 20;
+
+/// The runtimes a case runs on.
+enum class RuntimeKind : std::uint8_t
+{
+  kThreaded,
+  kManual,
+  kAdopted,
+};
+
+/// A runtime with one thread in each pool.
+auto smallRuntime() -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = 1;
+  options.handlerThreads = 1;
+  options.blockingThreads = 1;
+  return mcp::runtime::Runtime::create(options);
+}
+
+/// A runtime of @p kind; an adopted one runs on @p adopted, which the case never runs unless it
+/// says so.
+auto runtimeOf(RuntimeKind kind, boost::asio::io_context &adopted) -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  switch (kind)
+  {
+    case RuntimeKind::kManual:
+      return mcp::runtime::Runtime::manual();
+    case RuntimeKind::kAdopted:
+      return mcp::runtime::Runtime::adopt(adopted.get_executor(), adopted.get_executor(), adopted.get_executor());
+    case RuntimeKind::kThreaded:
+      break;
+  }
+  return smallRuntime();
+}
+
+auto routerOn(const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> mcp::jsonrpc::RouterOptions
+{
+  mcp::jsonrpc::RouterOptions options;
+  options.runtime = runtime;
+  return options;
+}
+
+/// A sender that records what it is handed and tells when it was first called.
+struct SignallingSender
+{
+  std::shared_ptr<SentMessages> sent = std::make_shared<SentMessages>();
+  std::shared_ptr<std::promise<void>> called = std::make_shared<std::promise<void>>();
+  std::future<void> firstCall = called->get_future();
+  std::shared_ptr<std::once_flag> once = std::make_shared<std::once_flag>();
+
+  [[nodiscard]] auto sender() const -> mcp::jsonrpc::OutboundMessageSender
+  {
+    return [sent = sent, called = called, once = once](const RequestContext &, Message message) -> void
+    {
+      sent->record(message);
+      std::call_once(*once, [&called]() -> void { called->set_value(); });
+    };
+  }
+};
+
+/// What a response callback saw.
+struct CallbackRecord
+{
+  std::mutex mutex;
+  int calls = 0;
+  std::thread::id thread;
+  std::string message;
+};
+
+auto recordingCallback(const std::shared_ptr<CallbackRecord> &record) -> mcp::jsonrpc::Router::ResponseCallback
+{
+  return [record](const Response &response) -> void
+  {
+    const std::scoped_lock lock(record->mutex);
+    ++record->calls;
+    record->thread = std::this_thread::get_id();
+    record->message = errorMessage(response);
+  };
+}
+
+/// Keeps the only handler thread of a runtime busy until release(), so that what is posted to
+/// the handler executor afterwards waits in its queue. Released at the latest when destroyed.
+class OccupiedHandlerThread
+{
+public:
+  explicit OccupiedHandlerThread(const std::shared_ptr<mcp::runtime::Runtime> &runtime)
+  {
+    const auto entered = std::make_shared<std::promise<void>>();
+    std::future<void> running = entered->get_future();
+    boost::asio::post(runtime->handlerExecutor(),
+                      [entered, released = released_]() -> void
+                      {
+                        entered->set_value();
+                        static_cast<void>(released.wait_for(kMustHappen));
+                      });
+    occupied_ = running.wait_for(kMustHappen) == std::future_status::ready;
+  }
+
+  ~OccupiedHandlerThread() { release(); }
+
+  OccupiedHandlerThread(const OccupiedHandlerThread &) = delete;
+  OccupiedHandlerThread(OccupiedHandlerThread &&) = delete;
+  auto operator=(const OccupiedHandlerThread &) -> OccupiedHandlerThread & = delete;
+  auto operator=(OccupiedHandlerThread &&) -> OccupiedHandlerThread & = delete;
+
+  [[nodiscard]] auto occupied() const -> bool { return occupied_; }
+
+  auto release() -> void
+  {
+    std::call_once(releaseOnce_, [this]() -> void { release_.set_value(); });
+  }
+
+private:
+  std::promise<void> release_;
+  std::shared_future<void> released_ = release_.get_future().share();
+  std::once_flag releaseOnce_;
+  bool occupied_ = false;
+};
+
+}  // namespace
+
+// A request in flight when its runtime shuts down has nobody left to answer it or to time it
+// out: the shutdown ends it, and its future is ready when shutdown() returns.
+TEST_CASE("router: a request in flight when its runtime shuts down is answered with the shutdown error when shutdown() returns", "[concurrency][gap]")
+{
+  RuntimeKind kind = RuntimeKind::kThreaded;
+  mcp::jsonrpc::OutboundRequestOptions options;
+  SECTION("a runtime with threads, no timeout") {}
+  SECTION("a runtime with threads, a timeout that has not expired")
+  {
+    options.timeout = kNeverExpires;
+  }
+  SECTION("a manual runtime, a timeout that has not expired")
+  {
+    kind = RuntimeKind::kManual;
+    options.timeout = kNeverExpires;
+  }
+  SECTION("an adopted runtime, a timeout that has not expired")
+  {
+    kind = RuntimeKind::kAdopted;
+    options.timeout = kNeverExpires;
+  }
+
+  boost::asio::io_context adopted;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = runtimeOf(kind, adopted);
+  mcp::jsonrpc::Router router(routerOn(runtime));
+  const SignallingSender sender;
+  router.setOutboundMessageSender(sender.sender());
+
+  std::future<Response> answered = router.sendRequest(RequestContext {}, makeRequest(41, std::string(kSilentMethod)), options);
+  if (kind == RuntimeKind::kManual)
+  {
+    // The send waits for the thread that drives the runtime.
+    static_cast<void>(runtime->poll());
+  }
+  REQUIRE(sender.sent->requestCount(RequestId {std::int64_t {41}}) == 1U);
+  REQUIRE_FALSE(isReady(answered, std::chrono::milliseconds {0}));
+
+  runtime->shutdown();
+
+  REQUIRE(isReady(answered, std::chrono::milliseconds {0}));
+  CHECK(errorMessage(answered.get()) == kRuntimeShutdownMessage);
+  router.stop();
+}
+
+// A request whose send still waits in a queue when the runtime shuts down is ended by the
+// shutdown and never sent: on a manual runtime that is never polled, behind the only handler
+// thread, and in the queue of an adopted runtime's executor, which the application runs later.
+TEST_CASE("router: a request whose send is still queued when its runtime shuts down is answered with the shutdown error and never sent", "[concurrency][gap]")
+{
+  RuntimeKind kind = RuntimeKind::kThreaded;
+  SECTION("behind the only handler thread of a runtime with threads") {}
+  SECTION("on a manual runtime that is never polled")
+  {
+    kind = RuntimeKind::kManual;
+  }
+  SECTION("in the queue of an adopted runtime's executor")
+  {
+    kind = RuntimeKind::kAdopted;
+  }
+
+  boost::asio::io_context adopted;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = runtimeOf(kind, adopted);
+  mcp::jsonrpc::Router router(routerOn(runtime));
+  const SignallingSender sender;
+  router.setOutboundMessageSender(sender.sender());
+  std::optional<OccupiedHandlerThread> occupied;
+  if (kind == RuntimeKind::kThreaded)
+  {
+    occupied.emplace(runtime);
+    REQUIRE(occupied->occupied());
+  }
+
+  const auto answer = std::make_shared<std::promise<Response>>();
+  std::future<Response> answered = answer->get_future();
+  mcp::jsonrpc::OutboundRequestOptions options;
+  options.timeout = kNeverExpires;
+  router.asyncSendRequest(RequestContext {}, makeRequest(42, std::string(kSilentMethod)), options, completionInto(answer, RequestId {std::int64_t {42}}));
+  REQUIRE_FALSE(isReady(answered, std::chrono::milliseconds {0}));
+
+  bool ended = false;
+  if (occupied.has_value())
+  {
+    // The shutdown joins the occupied thread: the request must end while it still waits.
+    std::thread shutdown([&runtime]() -> void { runtime->shutdown(); });
+    ended = isReady(answered, kMustHappen);
+    occupied->release();
+    shutdown.join();
+  }
+  else
+  {
+    runtime->shutdown();
+    ended = isReady(answered, std::chrono::milliseconds {0});
+  }
+  REQUIRE(ended);
+  CHECK(errorMessage(answered.get()) == kRuntimeShutdownMessage);
+
+  if (kind == RuntimeKind::kAdopted)
+  {
+    // The application's executor still runs the send it holds; the send does nothing.
+    static_cast<void>(adopted.poll());
+  }
+  router.stop();
+  CHECK(sender.sent->requestCount(RequestId {std::int64_t {42}}) == 0U);
+}
+
+// The response callback of a request that the runtime's shutdown ends is not called on the
+// thread inside shutdown(): it runs once, on the next thread that drains the router's callback
+// queue - its stop(), its destructor or the next callback queued - with the shutdown error.
+TEST_CASE("router: the response callback of a request its runtime's shutdown ends runs once, later, not on the thread that shut the runtime down", "[concurrency][gap]")
+{
+  enum class Drain : std::uint8_t
+  {
+    kStop,
+    kDestructor,
+    kNextCallback,
+  };
+  Drain drain = Drain::kStop;
+  SECTION("the router's stop() runs it") {}
+  SECTION("the router's destructor runs it")
+  {
+    drain = Drain::kDestructor;
+  }
+  SECTION("the next callback queued runs it first")
+  {
+    drain = Drain::kNextCallback;
+  }
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = smallRuntime();
+  auto router = std::make_unique<mcp::jsonrpc::Router>(routerOn(runtime));
+  SignallingSender sender;
+  router->setOutboundMessageSender(sender.sender());
+  const auto record = std::make_shared<CallbackRecord>();
+  router->sendRequest(RequestContext {}, makeRequest(43, std::string(kSilentMethod)), mcp::jsonrpc::OutboundRequestOptions {}, recordingCallback(record));
+  // The send runs on the handler executor.
+  REQUIRE(sender.firstCall.wait_for(kMustHappen) == std::future_status::ready);
+
+  // The thread stays alive until the case ends: a thread that ran the callback carries its id only
+  // if it is that thread (see cm_support::ParkedThread).
+  const cm_support::ParkedThread shutdown([&runtime]() -> void { runtime->shutdown(); });
+  shutdown.awaitReturned();
+  {
+    // shutdown() has returned and the runtime has no thread left that could run the callback.
+    const std::scoped_lock lock(record->mutex);
+    CHECK(record->calls == 0);
+  }
+
+  bool nextCallbackRan = false;
+  switch (drain)
+  {
+    case Drain::kStop:
+      router->stop();
+      break;
+    case Drain::kDestructor:
+      router.reset();
+      break;
+    case Drain::kNextCallback:
+    {
+      // Queued behind the callback the shutdown left: that one has run when this one runs.
+      int callsBeforeNext = -1;
+      router->queueCallback(
+        [&nextCallbackRan, &callsBeforeNext, record]() -> void
+        {
+          nextCallbackRan = true;
+          const std::scoped_lock lock(record->mutex);
+          callsBeforeNext = record->calls;
+        });
+      CHECK(nextCallbackRan);
+      CHECK(callsBeforeNext == 1);
+      break;
+    }
+  }
+
+  const std::scoped_lock lock(record->mutex);
+  CHECK(record->calls == 1);
+  CHECK(record->message == kRuntimeShutdownMessage);
+  CHECK(record->thread == std::this_thread::get_id());
+  CHECK(record->thread != shutdown.id());
+}
+
+// What the shutdown lets go of is destroyed on the thread inside shutdown(), and that can be the
+// last reference to a router: here a function posted to a manual runtime that never ran holds it,
+// and the shutdown's drain destroys that function. The router's destructor stops it there, and the
+// stop runs the response callback the shutdown queued on that thread: once, with the shutdown
+// error. An application that keeps the callbacks off that thread holds its routers, clients and
+// servers past the shutdown, or stops them first.
+TEST_CASE("router: the response callback of a router whose last reference its runtime's shutdown lets go of runs once, on the thread inside shutdown()", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::manual();
+  auto router = std::make_shared<mcp::jsonrpc::Router>(routerOn(runtime));
+  const SignallingSender sender;
+  router->setOutboundMessageSender(sender.sender());
+  const auto record = std::make_shared<CallbackRecord>();
+  router->sendRequest(RequestContext {}, makeRequest(53, std::string(kSilentMethod)), mcp::jsonrpc::OutboundRequestOptions {}, recordingCallback(record));
+  // The send waits for the thread that drives the runtime.
+  static_cast<void>(runtime->poll());
+  REQUIRE(sender.sent->requestCount(RequestId {std::int64_t {53}}) == 1U);
+  // The router's last reference waits on the handler executor, which nothing polls any more.
+  boost::asio::post(runtime->handlerExecutor(), [lastReference = std::move(router)]() -> void { static_cast<void>(lastReference); });
+
+  // The thread stays alive until the case ends (see cm_support::ParkedThread).
+  const cm_support::ParkedThread shutdown([&runtime]() -> void { runtime->shutdown(); });
+  shutdown.awaitReturned();
+
+  const std::scoped_lock lock(record->mutex);
+  CHECK(record->calls == 1);
+  CHECK(record->message == kRuntimeShutdownMessage);
+  CHECK(record->thread == shutdown.id());
+}
+
+// The shutdown of a runtime ends a router's request that has only a future. What waits for the
+// router to have no work left does not run on the thread inside shutdown(): that thread leaves
+// the end of its work to the next thread that drains the router. Each call that waits for the
+// router is such a thread: it returns, a bounded wait finds the router idle, and a callback queued
+// afterwards runs at once, on the thread that queues it.
+TEST_CASE("router: every call that waits for a router returns after its runtime's shutdown ended a request of it", "[concurrency][gap]")
+{
+  enum class Drain : std::uint8_t
+  {
+    kStop,
+    kWait,
+    kBoundedWait,
+    kDestructor,
+    kNextCallback,
+  };
+  Drain drain = Drain::kStop;
+  SECTION("stop()") {}
+  SECTION("waitForActiveCallbacks()")
+  {
+    drain = Drain::kWait;
+  }
+  SECTION("waitForActiveCallbacks() with a timeout")
+  {
+    drain = Drain::kBoundedWait;
+  }
+  SECTION("the destructor")
+  {
+    drain = Drain::kDestructor;
+  }
+  SECTION("a callback queued afterwards")
+  {
+    drain = Drain::kNextCallback;
+  }
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = smallRuntime();
+  auto router = std::make_unique<mcp::jsonrpc::Router>(routerOn(runtime));
+  router->setOutboundMessageSender(recordingSender(std::make_shared<SentMessages>()));
+  std::future<Response> answered = router->sendRequest(RequestContext {}, makeRequest(53, std::string(kSilentMethod)));
+  REQUIRE_FALSE(isReady(answered, std::chrono::milliseconds {0}));
+  std::thread shutdown([&runtime]() -> void { runtime->shutdown(); });
+  shutdown.join();
+  REQUIRE(isReady(answered, std::chrono::milliseconds {0}));
+  CHECK(errorMessage(answered.get()) == kRuntimeShutdownMessage);
+
+  bool idle = false;
+  std::thread::id ranOn;
+  bool ranOnQueuer = false;
+  const bool returned = cm_support::completesWithin(kMustHappen,
+                                                    [&router, drain, &idle, &ranOn, &ranOnQueuer]() -> void
+                                                    {
+                                                      switch (drain)
+                                                      {
+                                                        case Drain::kStop:
+                                                          router->stop();
+                                                          break;
+                                                        case Drain::kWait:
+                                                          router->waitForActiveCallbacks();
+                                                          break;
+                                                        case Drain::kBoundedWait:
+                                                          idle = router->waitForActiveCallbacks(kMustHappen);
+                                                          break;
+                                                        case Drain::kDestructor:
+                                                          router.reset();
+                                                          break;
+                                                        case Drain::kNextCallback:
+                                                        {
+                                                          router->queueCallback([&ranOn]() -> void { ranOn = std::this_thread::get_id(); });
+                                                          // Compared while the queuing thread exists: a later thread may carry its id.
+                                                          ranOnQueuer = ranOn == std::this_thread::get_id();
+                                                          break;
+                                                        }
+                                                      }
+                                                    });
+  if (!returned)
+  {
+    cm_support::failAndAbandon("a call that waits for a router whose runtime's shutdown ended a request did not return");
+  }
+
+  if (drain == Drain::kBoundedWait)
+  {
+    CHECK(idle);
+  }
+  if (drain == Drain::kNextCallback)
+  {
+    CHECK(ranOnQueuer);
+  }
+}
+
+// A response and the runtime's shutdown that race end the request once: dispatchResponse()
+// reports that it took the request exactly when the future holds that response, and otherwise
+// the future holds the shutdown error.
+TEST_CASE("router: a response and the runtime's shutdown that race end the request once", "[concurrency][gap]")
+{
+  enum class Order : std::uint8_t
+  {
+    kResponseFirst,
+    kShutdownFirst,
+    kTogether,
+  };
+  Order order = Order::kResponseFirst;
+  int rounds = 1;
+  SECTION("the response arrives before the shutdown") {}
+  SECTION("the response arrives after the shutdown")
+  {
+    order = Order::kShutdownFirst;
+  }
+  SECTION("both at once")
+  {
+    order = Order::kTogether;
+    rounds = kResponseRaceRounds;
+  }
+
+  for (int round = 0; round < rounds; ++round)
+  {
+    const std::shared_ptr<mcp::runtime::Runtime> runtime = smallRuntime();
+    mcp::jsonrpc::Router router(routerOn(runtime));
+    const SignallingSender sender;
+    router.setOutboundMessageSender(sender.sender());
+    mcp::jsonrpc::OutboundRequestOptions options;
+    options.timeout = kNeverExpires;
+    const RequestId id {std::int64_t {44}};
+    std::future<Response> answered = router.sendRequest(RequestContext {}, makeRequest(44, std::string(kSilentMethod)), options);
+    REQUIRE(sender.sent->requestCount(id) == 1U);
+
+    bool taken = false;
+    switch (order)
+    {
+      case Order::kResponseFirst:
+        taken = router.dispatchResponse(RequestContext {}, makeSuccess(id));
+        runtime->shutdown();
+        CHECK(taken);
+        break;
+      case Order::kShutdownFirst:
+        runtime->shutdown();
+        taken = router.dispatchResponse(RequestContext {}, makeSuccess(id));
+        CHECK_FALSE(taken);
+        break;
+      case Order::kTogether:
+      {
+        std::promise<void> start;
+        const std::shared_future<void> go = start.get_future().share();
+        std::thread responder(
+          [&router, &taken, &id, go]() -> void
+          {
+            go.wait();
+            taken = router.dispatchResponse(RequestContext {}, makeSuccess(id));
+          });
+        std::thread shutdown(
+          [&runtime, go]() -> void
+          {
+            go.wait();
+            runtime->shutdown();
+          });
+        start.set_value();
+        responder.join();
+        shutdown.join();
+        break;
+      }
+    }
+
+    REQUIRE(isReady(answered, std::chrono::milliseconds {0}));
+    const Response response = answered.get();
+    CHECK(isSuccess(response) == taken);
+    if (!taken)
+    {
+      CHECK(errorMessage(response) == kRuntimeShutdownMessage);
+    }
+    router.stop();
+  }
+}
+
+namespace
+{
+
+/// How long a case lets a call that has to wait go on waiting before it releases what the call
+/// waits for: a call that returned meanwhile did not wait.
+constexpr std::chrono::milliseconds kWhileHeld {100};
+
+/// Holds the thread that ends the requests at a shutdown inside the completion of one of them,
+/// until release(); released at the latest when destroyed.
+class DeliveryGate
+{
+public:
+  DeliveryGate() = default;
+  ~DeliveryGate() { release(); }
+
+  DeliveryGate(const DeliveryGate &) = delete;
+  DeliveryGate(DeliveryGate &&) = delete;
+  auto operator=(const DeliveryGate &) -> DeliveryGate & = delete;
+  auto operator=(DeliveryGate &&) -> DeliveryGate & = delete;
+
+  /// Tells entered() and then waits for release(), at most kMustHappen.
+  [[nodiscard]] auto completion() const -> mcp::detail::Completion<Response>
+  {
+    return mcp::detail::Completion<Response>(
+      [entered = entered_, released = released_](mcp::detail::Completion<Response>::Result /*result*/) -> void
+      {
+        entered->set_value();
+        static_cast<void>(released.wait_for(kMustHappen));
+      });
+  }
+
+  /// True once a thread is held in the completion, within kMustHappen.
+  [[nodiscard]] auto entered() -> bool { return enteredFuture_.wait_for(kMustHappen) == std::future_status::ready; }
+
+  auto release() -> void
+  {
+    std::call_once(releaseOnce_, [this]() -> void { release_.set_value(); });
+  }
+
+private:
+  std::shared_ptr<std::promise<void>> entered_ = std::make_shared<std::promise<void>>();
+  std::future<void> enteredFuture_ = entered_->get_future();
+  std::promise<void> release_;
+  std::shared_future<void> released_ = release_.get_future().share();
+  std::once_flag releaseOnce_;
+};
+
+/// The thread on which a LaterShutdown calls shutdown().
+enum class ShutdownCaller : std::uint8_t
+{
+  kApplicationThread,
+  kHandlerThread,
+  kIoThread,
+};
+
+/// A shutdown() of a runtime that a thread calls once go() is called, and whether a future was
+/// ready when that call returned. The thread is one of its own, or the handler or I/O thread of
+/// the runtime, which it takes from the construction on.
+class LaterShutdown
+{
+public:
+  LaterShutdown(const std::shared_ptr<mcp::runtime::Runtime> &runtime, ShutdownCaller caller, const std::future<Response> &answered)
+  {
+    auto call = [runtime = runtime.get(), &answered, state = state_]() -> void
+    {
+      state->waiting.set_value();
+      if (state->started.wait_for(kMustHappen) != std::future_status::ready)
+      {
+        state->returned.set_value(false);
+        return;
+      }
+      runtime->shutdown();
+      state->returned.set_value(isReady(answered, std::chrono::milliseconds {0}));
+    };
+    switch (caller)
+    {
+      case ShutdownCaller::kApplicationThread:
+        thread_ = std::thread(std::move(call));
+        break;
+      case ShutdownCaller::kHandlerThread:
+        boost::asio::post(runtime->handlerExecutor(), std::move(call));
+        break;
+      case ShutdownCaller::kIoThread:
+        boost::asio::post(runtime->ioExecutor(), std::move(call));
+        break;
+    }
+  }
+
+  ~LaterShutdown()
+  {
+    go();
+    if (thread_.joinable())
+    {
+      thread_.join();
+    }
+  }
+
+  LaterShutdown(const LaterShutdown &) = delete;
+  LaterShutdown(LaterShutdown &&) = delete;
+  auto operator=(const LaterShutdown &) -> LaterShutdown & = delete;
+  auto operator=(LaterShutdown &&) -> LaterShutdown & = delete;
+
+  /// True once the thread waits for go(), within kMustHappen.
+  [[nodiscard]] auto ready() -> bool { return waiting_.wait_for(kMustHappen) == std::future_status::ready; }
+
+  auto go() -> void
+  {
+    std::call_once(goOnce_, [this]() -> void { state_->start.set_value(); });
+  }
+
+  /// True when shutdown() has returned within @p limit.
+  [[nodiscard]] auto returnedWithin(std::chrono::milliseconds limit) -> bool { return returned_.wait_for(limit) == std::future_status::ready; }
+
+  /// Whether the future was ready when shutdown() returned; only once returnedWithin() is true.
+  [[nodiscard]] auto answeredAtReturn() -> bool { return returned_.get(); }
+
+private:
+  struct State
+  {
+    std::promise<void> waiting;
+    std::promise<void> start;
+    std::shared_future<void> started = start.get_future().share();
+    std::promise<bool> returned;
+  };
+
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+  std::future<void> waiting_ = state_->waiting.get_future();
+  std::future<bool> returned_ = state_->returned.get_future();
+  std::once_flag goOnce_;
+  std::thread thread_;
+};
+
+}  // namespace
+
+// Two threads shut a runtime down at once. Only the thread whose cancel comes first runs the
+// shutdown's callbacks, which end the requests in flight; the other returns only once they have
+// ended, so that for both a future is ready when shutdown() returns. The first caller is held
+// inside that delivery by the completion of a request of the router that subscribed first. The
+// second is a thread of the application or one of the runtime's own threads, which the first
+// joins once the delivery has ended.
+TEST_CASE("router: a shutdown() made while another thread's shutdown() ends the requests in flight returns once they have ended", "[concurrency][gap]")
+{
+  RuntimeKind kind = RuntimeKind::kThreaded;
+  ShutdownCaller caller = ShutdownCaller::kApplicationThread;
+  SECTION("a runtime with threads, the second call on a thread of the application") {}
+  SECTION("a runtime with threads, the second call on its handler thread")
+  {
+    caller = ShutdownCaller::kHandlerThread;
+  }
+  SECTION("a runtime with threads, the second call on its I/O thread")
+  {
+    caller = ShutdownCaller::kIoThread;
+  }
+  SECTION("a manual runtime, the second call on a thread of the application")
+  {
+    kind = RuntimeKind::kManual;
+  }
+
+  boost::asio::io_context adopted;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = runtimeOf(kind, adopted);
+  // A router subscribes to the shutdown with its first request, and the shutdown ends the
+  // requests of the routers in that order: those of `held` before those of `later`.
+  mcp::jsonrpc::Router held(routerOn(runtime));
+  mcp::jsonrpc::Router later(routerOn(runtime));
+  held.setOutboundMessageSender(recordingSender(std::make_shared<SentMessages>()));
+  later.setOutboundMessageSender(recordingSender(std::make_shared<SentMessages>()));
+  DeliveryGate gate;
+  held.asyncSendRequest(RequestContext {}, makeRequest(45, std::string(kSilentMethod)), mcp::jsonrpc::OutboundRequestOptions {}, gate.completion());
+  std::future<Response> answered = later.sendRequest(RequestContext {}, makeRequest(46, std::string(kSilentMethod)));
+  if (kind == RuntimeKind::kManual)
+  {
+    static_cast<void>(runtime->poll());
+  }
+  REQUIRE_FALSE(isReady(answered, std::chrono::milliseconds {0}));
+  LaterShutdown second(runtime, caller, answered);
+  REQUIRE(second.ready());
+
+  std::thread first([&runtime]() -> void { runtime->shutdown(); });
+  const bool firstHeld = gate.entered();
+  second.go();
+  const bool returnedWhileHeld = second.returnedWithin(kWhileHeld);
+  gate.release();
+  const bool returned = second.returnedWithin(kMustHappen);
+  first.join();
+
+  REQUIRE(firstHeld);
+  CHECK_FALSE(returnedWhileHeld);
+  REQUIRE(returned);
+  CHECK(second.answeredAtReturn());
+  REQUIRE(isReady(answered, std::chrono::milliseconds {0}));
+  CHECK(errorMessage(answered.get()) == kRuntimeShutdownMessage);
+  held.stop();
+  later.stop();
+}
+
+// A thread stops or destroys a router while the shutdown of its runtime is still ending the
+// router's requests, held inside the completion of one of them. The stop waits for that delivery,
+// and the response callback of the other request runs exactly once, on the thread that stops,
+// with the shutdown error - whether the shutdown ended its request before or after the held one.
+// A callback that the stop runs may call shutdown() itself: that call waits for the delivery
+// too, which does not wait for it.
+TEST_CASE("router: a stop() or destruction during the delivery of its runtime's shutdown runs the response callback exactly once", "[concurrency][gap]")
+{
+  bool destroy = false;
+  bool callbackShutsDown = false;
+  SECTION("stop()") {}
+  SECTION("stop(), whose callback calls shutdown()")
+  {
+    callbackShutsDown = true;
+  }
+  SECTION("the destructor")
+  {
+    destroy = true;
+  }
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = smallRuntime();
+  auto router = std::make_unique<mcp::jsonrpc::Router>(routerOn(runtime));
+  router->setOutboundMessageSender(recordingSender(std::make_shared<SentMessages>()));
+  DeliveryGate gate;
+  router->asyncSendRequest(RequestContext {}, makeRequest(47, std::string(kSilentMethod)), mcp::jsonrpc::OutboundRequestOptions {}, gate.completion());
+  const auto record = std::make_shared<CallbackRecord>();
+  mcp::jsonrpc::Router::ResponseCallback callback = recordingCallback(record);
+  if (callbackShutsDown)
+  {
+    callback = [recorded = std::move(callback), runtimeOfCallback = runtime.get()](const Response &response) -> void
+    {
+      recorded(response);
+      runtimeOfCallback->shutdown();
+    };
+  }
+  router->sendRequest(RequestContext {}, makeRequest(48, std::string(kSilentMethod)), mcp::jsonrpc::OutboundRequestOptions {}, std::move(callback));
+
+  // The stopper exists from before the shutdown begins and both threads stay alive until the
+  // comparisons below: a thread that ran the callback carries the id of one of them only if it is
+  // that one (see cm_support::ParkedThread).
+  std::promise<void> startStop;
+  const std::shared_future<void> stopStarted = startStop.get_future().share();
+  const cm_support::ParkedThread stopper(
+    [&router, destroy, stopStarted]() -> void
+    {
+      static_cast<void>(stopStarted.wait_for(kMustHappen));
+      if (destroy)
+      {
+        router.reset();
+      }
+      else
+      {
+        router->stop();
+      }
+    });
+  const cm_support::ParkedThread shutdown([&runtime]() -> void { runtime->shutdown(); });
+  const bool held = gate.entered();
+
+  startStop.set_value();
+  const bool returnedWhileHeld = stopper.returnedWithin(kWhileHeld);
+  gate.release();
+  stopper.awaitReturned();
+  shutdown.awaitReturned();
+
+  REQUIRE(held);
+  CHECK_FALSE(returnedWhileHeld);
+  const std::scoped_lock lock(record->mutex);
+  CHECK(record->calls == 1);
+  CHECK(record->message == kRuntimeShutdownMessage);
+  CHECK(record->thread == stopper.id());
+  CHECK(record->thread != shutdown.id());
+}
+
+// A completion that the shutdown of runtime A runs shuts runtime B down, and a completion that
+// one runs shuts A down again, on the same thread: a call nested in the delivery of a shutdown
+// does not wait for that delivery, and every request of both runtimes ends with the shutdown
+// error.
+TEST_CASE("router: a shutdown() called from inside the delivery of a shutdown, of another runtime or of its own, returns", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> first = smallRuntime();
+  const std::shared_ptr<mcp::runtime::Runtime> second = smallRuntime();
+  mcp::jsonrpc::Router firstRouter(routerOn(first));
+  mcp::jsonrpc::Router secondRouter(routerOn(second));
+  firstRouter.setOutboundMessageSender(recordingSender(std::make_shared<SentMessages>()));
+  secondRouter.setOutboundMessageSender(recordingSender(std::make_shared<SentMessages>()));
+  mcp::runtime::Runtime *const firstRuntime = first.get();
+  mcp::runtime::Runtime *const secondRuntime = second.get();
+  firstRouter.asyncSendRequest(RequestContext {},
+                               makeRequest(49, std::string(kSilentMethod)),
+                               mcp::jsonrpc::OutboundRequestOptions {},
+                               mcp::detail::Completion<Response>([secondRuntime](mcp::detail::Completion<Response>::Result /*result*/) -> void { secondRuntime->shutdown(); }));
+  secondRouter.asyncSendRequest(RequestContext {},
+                                makeRequest(50, std::string(kSilentMethod)),
+                                mcp::jsonrpc::OutboundRequestOptions {},
+                                mcp::detail::Completion<Response>([firstRuntime](mcp::detail::Completion<Response>::Result /*result*/) -> void { firstRuntime->shutdown(); }));
+  std::future<Response> firstAnswered = firstRouter.sendRequest(RequestContext {}, makeRequest(51, std::string(kSilentMethod)));
+  std::future<Response> secondAnswered = secondRouter.sendRequest(RequestContext {}, makeRequest(52, std::string(kSilentMethod)));
+
+  if (!cm_support::completesWithin(kMustHappen, [&first]() -> void { first->shutdown(); }))
+  {
+    cm_support::failAndAbandon("a shutdown() nested in the delivery of a shutdown did not return");
+  }
+
+  CHECK(second->isShutdown());
+  REQUIRE(isReady(firstAnswered, std::chrono::milliseconds {0}));
+  REQUIRE(isReady(secondAnswered, std::chrono::milliseconds {0}));
+  CHECK(errorMessage(firstAnswered.get()) == kRuntimeShutdownMessage);
+  CHECK(errorMessage(secondAnswered.get()) == kRuntimeShutdownMessage);
+  firstRouter.stop();
+  secondRouter.stop();
 }

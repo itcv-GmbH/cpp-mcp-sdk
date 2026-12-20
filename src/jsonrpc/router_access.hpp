@@ -25,7 +25,10 @@ struct RouterAccess
   /// @p router and no queued callback is left to run (AsyncScope::onIdle on its activity): at
   /// once on the calling thread when that holds now, otherwise on the thread that ends the last
   /// of them. A handler that is queued on the handler executor but has not started does not hold
-  /// it back.
+  /// it back. It never runs on a thread inside the shutdown of the router's runtime: what that
+  /// thread ends, and a call made on it, leave @p callback to the next thread that drains the
+  /// router (its stop(), waitForActiveCallbacks() or destruction, a whenIdle() or a callback
+  /// queued on another thread).
   static auto whenIdle(Router &router, std::function<void()> callback) -> void;
 };
 

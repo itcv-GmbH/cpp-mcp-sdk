@@ -89,6 +89,16 @@ public:
     /// a lock that any thread holds while it calls `cancel()`. A callback that is running when
     /// the registration is released may still be running after `release()` returns, as a posted
     /// callback may be on its strand: it must own (share) everything it touches.
+    ///
+    /// Destroying objects the application owns is the one effect on application code a callback
+    /// may have: the HTTP server's callback on the runtime's shutdown token destroys the
+    /// continuations and responses of the application still queued for its connections, which
+    /// no strand of the shut-down runtime runs any more. It never calls them. The runtime's own
+    /// drain does the same with the work it never ran: a function still queued on its executors
+    /// when it shuts down is destroyed, unrun, on the draining thread. A destructor of such an
+    /// object therefore runs inside `cancel()` - for the runtime's token, inside
+    /// `Runtime::shutdown()` - and must not block on the runtime: it must not wait for work on
+    /// its executors, for its threads or for its shutdown.
     [[nodiscard]] auto subscribeInline(Callback callback) const -> Registration;
 
   private:

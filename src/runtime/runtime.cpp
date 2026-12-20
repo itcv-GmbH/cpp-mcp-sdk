@@ -163,6 +163,12 @@ struct Runtime::State
   std::shared_ptr<void> retiredRegistry;
   /// Cancelled by shutdown() once the owned contexts are stopped (see RuntimeIoAccess::shutdownToken()).
   ::mcp::detail::CancelSource shutdownSignal;
+  /// Holds a frame of every thread inside shutdown() for the whole call (see
+  /// RuntimeIoAccess::runningInShutdown()).
+  detail::AsyncScope shutdownCallers;
+  /// Holds a frame of each thread inside shutdown() while it cancels shutdownSignal; the one whose
+  /// cancel() comes first runs every callback. Each caller joins it afterwards (see shutdown()).
+  detail::AsyncScope shutdownDelivery;
   [[nodiscard]] auto runningInOwnedThread() const noexcept -> bool
   {
     if (ioContext != nullptr && ioContext->get_executor().running_in_this_thread())
@@ -1089,9 +1095,24 @@ auto Runtime::shutdown() noexcept -> void
     return;
   }
 
+  // Every thread inside this call holds a frame, so the SDK can tell it (runningInShutdown()):
+  // what the shutdown signal and the drain of the queued work complete there runs no code of
+  // the application.
+  const auto callerFrame = state->shutdownCallers.tryEnter();
+  static_cast<void>(callerFrame);
+
   state->stopOwnedContexts();
-  // Outside stopMutex: the callbacks run on this thread.
-  state->shutdownSignal.cancel();
+  {
+    // Outside stopMutex: the callbacks run on this thread, when its cancel() comes first.
+    const auto deliveryFrame = state->shutdownDelivery.tryEnter();
+    static_cast<void>(deliveryFrame);
+    state->shutdownSignal.cancel();
+  }
+  // What the signal ends, the outbound requests in flight, has ended when any call returns: a
+  // call whose cancel() found the signal cancelled already waits here until the thread that
+  // runs the callbacks is done. join() skips the frames of this thread, so a call nested in
+  // those callbacks, on the thread that runs them, does not wait for itself.
+  state->shutdownDelivery.join();
 
   if (state->mode == State::Mode::kManual)
   {
@@ -1276,6 +1297,11 @@ auto RuntimeIoAccess::runningInOwnThread(const Runtime &runtime) noexcept -> boo
   return runtime.state_ != nullptr && runtime.state_->runningInOwnedThread();
 }
 
+auto RuntimeIoAccess::isAdopted(const Runtime &runtime) noexcept -> bool
+{
+  return runtime.state_ != nullptr && runtime.state_->mode == Runtime::State::Mode::kAdopted;
+}
+
 auto RuntimeIoAccess::isHandlerStopped(const Runtime &runtime) noexcept -> bool
 {
   if (runtime.state_ == nullptr || runtime.state_->shutDown.load(std::memory_order_acquire))
@@ -1301,6 +1327,11 @@ auto RuntimeIoAccess::isHandlerStopped(const Runtime &runtime) noexcept -> bool
 auto RuntimeIoAccess::shutdownToken(const Runtime &runtime) noexcept -> ::mcp::detail::CancelToken
 {
   return runtime.state_->shutdownSignal.token();
+}
+
+auto RuntimeIoAccess::runningInShutdown(const Runtime &runtime) noexcept -> bool
+{
+  return runtime.state_ != nullptr && (runtime.state_->shutdownCallers.isCurrentThreadActive() || runtime.state_->serviceShutdownActiveFrames.isCurrentThreadActive());
 }
 
 }  // namespace mcp::runtime

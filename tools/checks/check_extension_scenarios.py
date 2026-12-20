@@ -11,7 +11,9 @@ Inputs, relative to the repository root:
   (the id is reserved; there is no test yet, so "test" and "case" are optional).
   An active scenario may carry "not_applicable": {"<record lane>": "<reason>"} for
   the record lanes (e.g. "L1-unit-windows") on which its test skips itself because the
-  platform cannot run it; every other lane of the scenario must still pass.
+  platform cannot run it; every other lane of the scenario must still pass. A scenario of a
+  lane that runs at milestone gates, not per push (L8 and L9, plan
+  .mydocs/plans/plan-concurrency-model.md section 9.1), carries "lane_kind": "milestone".
 - tests/extensions/rows.json: every requirement row, {"rows": [{"id": "TSK-01",
   "package": "TSK", "required": false, "polarity": "both"}]}
 - tests/**/*.cpp: Catch2 test cases carrying the scenario id as a tag, e.g. [TSK-P-001];
@@ -19,6 +21,8 @@ Inputs, relative to the repository root:
 
 Fails (exit 1, one line per problem) when:
 - a registry file or scenario is malformed, or a scenario id is malformed or duplicated;
+- "lane_kind" is not "milestone", is set on a lane other than L8 or L9, or an L8 or L9
+  scenario that is not planned lacks it;
 - an L1/L2/L6 scenario that is not planned has its tag on no Catch2 test case, the case
   title differs from the registry, or its CTest name is not declared under tests/;
 - the test case bound to a prefix scenario lacks [cm-prefix], the case of an active
@@ -32,6 +36,8 @@ Fails (exit 1, one line per problem) when:
   evidence records of that commit, or any non-pass result there other than "skipped"
   on a lane its "not_applicable" names; it passes on such a lane (the declaration is
   stale); a prefix scenario has a "pass" result; a planned scenario has any result.
+  A milestone scenario needs its pass only when a record of its lane exists for the
+  commit; without one it is reported as a notice (not run), neither a pass nor a problem.
   With --require-prefix-evidence, also when a prefix scenario has no "fail", "crash"
   or "timeout" result for that commit.
 
@@ -55,6 +61,9 @@ COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 # Lanes whose scenarios are Catch2 cases: the unit lanes and the sanitizer lane, which runs the same suites.
 CATCH2_LANES = {"L1", "L2", "L6"}
 STATES = ("prefix", "planned")
+LANE_KINDS = ("milestone",)
+# Lanes that run at milestone gates, not per push (plan section 9.1).
+MILESTONE_LANES = ("L8", "L9")
 PREFIX_TAG = "cm-prefix"
 # Results that show a prefix scenario's defect; "not-run" and "skipped" show nothing.
 PREFIX_FAILURE_RESULTS = {"fail", "crash", "timeout"}
@@ -88,6 +97,7 @@ class Scenario(NamedTuple):
     source: str
     state: Optional[str] = None
     not_applicable: Tuple[Tuple[str, str], ...] = ()
+    lane_kind: Optional[str] = None
 
 
 class Row(NamedTuple):
@@ -252,9 +262,19 @@ def parse_scenario(entry: object, package: str, where: str, problems: List[str])
         if isinstance(lane, str) and not record_lane.startswith(lane + "-"):
             problems.append(f'{where}: {scenario_id} names {record_lane!r} in "not_applicable", which is not a record lane of {lane} (expected {lane}-<name>)')
             ok = False
+    lane_kind = entry.get("lane_kind")
+    if "lane_kind" in entry and lane_kind not in LANE_KINDS:
+        problems.append(f'{where}: {scenario_id} has unknown lane_kind {lane_kind!r} (expected "milestone" or no "lane_kind")')
+        ok = False
+    elif lane_kind is not None and lane not in MILESTONE_LANES:
+        problems.append(f'{where}: {scenario_id} has lane_kind {lane_kind!r} but lane {lane}; only {" and ".join(MILESTONE_LANES)} run at milestone gates')
+        ok = False
+    elif lane in MILESTONE_LANES and not planned and lane_kind is None:
+        problems.append(f'{where}: {scenario_id} is on lane {lane}, which runs at milestone gates: it needs "lane_kind": "milestone"')
+        ok = False
     if not ok:
         return None
-    return Scenario(scenario_id, polarity, tuple(rows), lane, test, case, where, state, tuple(sorted(not_applicable.items())))
+    return Scenario(scenario_id, polarity, tuple(rows), lane, test, case, where, state, tuple(sorted(not_applicable.items())), lane_kind)
 
 
 # --------------------------------------------------------------------------- C++ test scan
@@ -563,8 +583,13 @@ def load_evidence(evidence_dir: Path, commit: str, problems: List[str], root: Op
 
 
 def check_evidence(
-    scenarios: Iterable[Scenario], records: List[Tuple[str, dict]], commit: str, require_prefix_evidence: bool = False
+    scenarios: Iterable[Scenario],
+    records: List[Tuple[str, dict]],
+    commit: str,
+    require_prefix_evidence: bool = False,
+    notices: Optional[List[str]] = None,
 ) -> List[str]:
+    """The problems of the records of one commit; milestone lanes without a record go to notices."""
     problems: List[str] = []
     registry = {scenario.id: scenario for scenario in scenarios}
     passes: Set[str] = set()
@@ -602,16 +627,30 @@ def check_evidence(
                     problems.append(f'{label}: {scenario.id} passes on lane {lane}, which its "not_applicable" names: drop the declaration')
             elif not (declared_not_applicable and result == "skipped"):
                 problems.append(f"{label}: {scenario.id} result is {result!r} for commit {commit}")
+    record_lanes = {record["lane"] for _, record in records}
+    not_run: Dict[str, List[str]] = {}
     for scenario_id in sorted(registry):
-        state = registry[scenario_id].state
-        if state is None and scenario_id not in passes:
-            problems.append(f"{scenario_id}: no pass result in the evidence for commit {commit}")
-        elif state == "prefix" and require_prefix_evidence and scenario_id not in prefix_failures:
+        scenario = registry[scenario_id]
+        if scenario.state is None and scenario_id not in passes:
+            if scenario.lane_kind == "milestone" and not any(lane_matches(lane, scenario.lane) for lane in record_lanes):
+                not_run.setdefault(scenario.lane, []).append(scenario_id)
+            else:
+                problems.append(f"{scenario_id}: no pass result in the evidence for commit {commit}")
+        elif scenario.state == "prefix" and require_prefix_evidence and scenario_id not in prefix_failures:
             problems.append(f"{scenario_id}: state prefix has no fail, crash or timeout result in the evidence for commit {commit}")
+    if notices is not None:
+        for lane, ids in sorted(not_run.items()):
+            notices.append(f"lane {lane} runs at milestone gates and has no record for commit {commit}: {', '.join(ids)} not verified (not run, neither a pass nor a failure)")
     return problems
 
 
-def run(root: Path, evidence: Optional[Path] = None, commit: Optional[str] = None, require_prefix_evidence: bool = False) -> List[str]:
+def run(
+    root: Path,
+    evidence: Optional[Path] = None,
+    commit: Optional[str] = None,
+    require_prefix_evidence: bool = False,
+    notices: Optional[List[str]] = None,
+) -> List[str]:
     root = root.resolve()
     problems: List[str] = []
     rows = load_rows(root / "tests" / "extensions" / "rows.json", problems, root)
@@ -622,7 +661,7 @@ def run(root: Path, evidence: Optional[Path] = None, commit: Optional[str] = Non
             problems.append(f"--commit must be a full 40-character lowercase commit SHA, got {commit!r}")
         else:
             records = load_evidence(evidence, commit, problems, root)
-            problems.extend(check_evidence(scenarios, records, commit, require_prefix_evidence))
+            problems.extend(check_evidence(scenarios, records, commit, require_prefix_evidence, notices))
     return problems
 
 
@@ -642,7 +681,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.require_prefix_evidence and args.evidence is None:
         parser.error("--require-prefix-evidence needs --evidence")
 
-    problems = run(args.root.resolve(), args.evidence, args.commit, args.require_prefix_evidence)
+    notices: List[str] = []
+    problems = run(args.root.resolve(), args.evidence, args.commit, args.require_prefix_evidence, notices)
+    for notice in notices:
+        print(f"NOTICE: {notice}")
     if problems:
         for problem in problems:
             print(problem)

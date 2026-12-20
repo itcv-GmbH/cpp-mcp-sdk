@@ -1,9 +1,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <initializer_list>
@@ -46,6 +46,7 @@
 #include "mcp/transport/http/session_directory.hpp"
 #include "mcp/transport/http/streamable_http_server.hpp"
 #include "mcp/transport/http/streamable_request_result.hpp"
+#include "runtime/runtime_io_access.hpp"
 #include "server/server_core.hpp"
 #include "transport/http/http_server_runtime_access.hpp"
 
@@ -53,6 +54,16 @@ namespace
 {
 
 constexpr std::string_view kName = "StreamableHttpServerRunner";  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
+/// Reported for each stateless notification that waited behind the stateless server's creation
+/// when that creation failed; its POST was answered 202 when it was deferred.
+constexpr std::string_view kDroppedStatelessNotification =  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
+  "A stateless notification deferred behind the stateless server's creation was dropped: the server could not be created";
+/// The most stateless notifications that wait behind the stateless server's creation; one more
+/// is refused, as a notification that cannot be routed is (HTTP 400). A deferred notification was
+/// answered 202 and holds no connection, so while the user's factory runs nothing else bounds
+/// them; the bound is that of the runtime's other queues of messages
+/// (security::kDefaultMaxSseBufferedMessages, the in-flight request limit).
+constexpr std::size_t kMaxDeferredStatelessNotifications = 1024U;  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
 
 namespace detail
 {
@@ -238,13 +249,27 @@ struct SessionRegistry final : public transport::http::SessionDirectory
                                              });
   }
 
-  /// A request deferred while the stateless server is being created.
+  /// A stateless request deferred while the stateless server is being created,
+  /// or the one that started the creation.
   struct StatelessReentry
   {
     jsonrpc::RequestContext context;
     jsonrpc::Request request;
     transport::http::StreamableRequestResume resume;
   };
+
+  /// A stateless notification that came while the stateless server was being
+  /// created, its POST answered at once, or the one that started the creation;
+  /// the creator hands it to the server it starts.
+  struct StatelessNotification
+  {
+    jsonrpc::RequestContext context;
+    jsonrpc::Notification notification;
+  };
+
+  /// A message deferred behind the stateless server's creation, or the one that
+  /// started it.
+  using StatelessMessage = std::variant<StatelessReentry, StatelessNotification>;
 
   /// Server::stop() with a failure contained: the runner stops servers on
   /// paths that cannot propagate one (stop(), destructors).
@@ -341,22 +366,46 @@ struct SessionRegistry final : public transport::http::SessionDirectory
     }
   }
 
+  /// Takes the first message deferred behind the stateless server's creation.
+  /// Called under mutex, with one deferred.
+  auto takeFirstDeferredLocked() -> StatelessMessage
+  {
+    StatelessMessage first = std::move(statelessDeferred.front());
+    statelessDeferred.pop_front();
+    if (std::holds_alternative<StatelessNotification>(first))
+    {
+      --statelessDeferredNotifications;
+    }
+    return first;
+  }
+
+  /// Takes every message deferred behind the stateless server's creation.
+  /// Called under mutex.
+  auto takeAllDeferredLocked() -> std::deque<StatelessMessage>
+  {
+    statelessDeferredNotifications = 0;
+    return std::exchange(statelessDeferred, {});
+  }
+
   std::mutex mutex;
-  /// Signals the publication (or the failure) of the stateless server creation.
-  std::condition_variable statelessPublished;
   std::unordered_map<std::string, std::shared_ptr<Session>> sessions;
   std::shared_ptr<Server> singleServer;
   std::shared_ptr<Server> statelessServer;
   /// Reserved by the thread creating the stateless server (single-flight).
   bool statelessCreating = false;
-  /// Requests deferred while the stateless server is being created
-  /// (single-flight): the creator re-enters their dispatch when the
-  /// publication is decided, on either of its exits, so the request path
-  /// never waits on the publication condition variable. The creator, a member
-  /// of the live runner state, runs them, so a record holds no reference to
-  /// the runner; the runner's stop answers the ones left, so none survives
-  /// into a later start(). Guarded by mutex.
-  std::vector<StatelessReentry> statelessReentries;
+  /// The messages - requests and notifications - deferred while the stateless
+  /// server is being created (single-flight), first in, first out: the
+  /// creator hands them to the server it started, in their order, after its
+  /// own message and before it publishes the server, so no thread waits for
+  /// the publication and no message that comes later overtakes them. A
+  /// creation that fails takes them all and fails each one. The creator, a
+  /// member of the live runner state, hands them on, so a record holds no
+  /// reference to the runner; the runner's stop takes the ones left, so none
+  /// survives into a later start(). Guarded by mutex.
+  std::deque<StatelessMessage> statelessDeferred;
+  /// The notifications among statelessDeferred, at most
+  /// kMaxDeferredStatelessNotifications. Guarded by mutex.
+  std::size_t statelessDeferredNotifications = 0;
   /// The server start() built to run the start validators before binding.
   /// The first server a request needs is this one, so a runner creates no
   /// more servers than before.
@@ -364,7 +413,9 @@ struct SessionRegistry final : public transport::http::SessionDirectory
   /// Set when stop() takes its snapshot of the servers in
   /// beginStopOfAllServers(); cleared by start(). A server published while it
   /// is set goes through the beginning of that stop (beginStopOf()) right after
-  /// its publication, so no server misses it.
+  /// its publication, so no server misses it. A stateless or single server
+  /// whose creation ends while it is set is not published: it is kept as
+  /// stopping instead, so a later start() does not find it.
   bool serversStopping = false;
   const std::optional<std::chrono::milliseconds> idleTimeout;
   const std::optional<std::size_t> maxCount;
@@ -613,6 +664,20 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
     }
   }
 
+  /// Stops @p server, whose creation ended after the runner's stop began: it
+  /// is kept as stopping under @p stopId instead of being published, where a
+  /// later start() would find it stopped. It goes through the steps of
+  /// beginStopOf() without its wait for the router work in flight, and stops
+  /// without a wait on this thread, as the server of a closed session does:
+  /// that work can be the handler of a message the creator handed to it,
+  /// calling the stop() that waits for the creator's request to return.
+  auto stopOvertakenServer(Server &server, std::uint64_t stopId) const -> void
+  {
+    stopKeptServer(sessionRegistry, server, stopId);
+    static_cast<void>(server.core_->router_.stopInboundRequests(kShuttingDown));
+    static_cast<void>(server.core_->router_.abortAllInboundRequests(kShuttingDown));
+  }
+
   /// Discards a session whose creation failed: the entry leaves the registry,
   /// the outbound gate closes and the server stops without a wait on this
   /// thread. The session never reached the transport (its initialize did not
@@ -741,23 +806,38 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
   }
 
   /// Answers the requests still deferred behind the stateless server's
-  /// creation with an error: the runner is stopping, so none of them
-  /// survives into a later start().
-  // NOLINTNEXTLINE(readability-make-member-function-const) - takes the deferred requests out of the shared registry
-  auto abandonStatelessReentries() -> void
+  /// creation with an error and drops the notifications deferred there, whose
+  /// POSTs were answered: the runner is stopping, so none of them survives into
+  /// a later start().
+  // NOLINTNEXTLINE(readability-make-member-function-const) - takes the deferred messages out of the shared registry
+  auto abandonStatelessDeferred() -> void
   {
-    std::vector<SessionRegistry::StatelessReentry> abandoned;
+    std::deque<SessionRegistry::StatelessMessage> abandoned;
     {
       const std::scoped_lock lock(sessionRegistry->mutex);
-      abandoned.swap(sessionRegistry->statelessReentries);
+      abandoned = sessionRegistry->takeAllDeferredLocked();
     }
+    answerAbandoned(abandoned);
+  }
 
-    for (const SessionRegistry::StatelessReentry &reentry : abandoned)
+  /// Answers each request of @p abandoned that the server is shutting down;
+  /// drops its notifications.
+  static auto answerAbandoned(const std::deque<SessionRegistry::StatelessMessage> &abandoned) -> void
+  {
+    for (const SessionRegistry::StatelessMessage &message : abandoned)
     {
-      transport::http::StreamableRequestResult result;
-      result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Server is shutting down."), reentry.request.id);
-      reentry.resume(std::move(result));
+      if (const auto *const reentry = std::get_if<SessionRegistry::StatelessReentry>(&message))
+      {
+        reentry->resume(shuttingDownResult(reentry->request.id));
+      }
     }
+  }
+
+  static auto shuttingDownResult(const jsonrpc::RequestId &requestId) -> transport::http::StreamableRequestResult
+  {
+    transport::http::StreamableRequestResult result;
+    result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string(kShuttingDown)), requestId);
+    return result;
   }
 
   auto stopAllServers() -> void
@@ -806,7 +886,7 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
     // The runner's tasks: none starts any more.
     const std::shared_ptr<::mcp::detail::AsyncScope> taskScope = sessionRegistry->closeTasks();
 
-    abandonStatelessReentries();
+    abandonStatelessDeferred();
 
     // Close every session's outbound gate and drop its transport state
     // outside the registry mutex. The entries are already out of the
@@ -839,10 +919,9 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
   /// Ends the run, or waits until the stop() that ends it has returned. A call
   /// made from inside the runner's work (isCallingThreadInside()) while another
   /// stop() is in progress returns at once instead: that stop waits for the
-  /// work the call is made from. So does a call made on one of the runtime's own
-  /// threads once the runtime is shut down, as soon as it finds it shut down:
-  /// that stop waits until those threads are joined. False for such a call,
-  /// true otherwise.
+  /// work the call is made from. So does a call that stop waits for once the
+  /// runtime is shut down (waitedForOnShutDownRuntime()), as soon as it finds
+  /// it shut down. False for such a call, true otherwise.
   auto stop() noexcept -> bool
   {
     {
@@ -863,12 +942,27 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
     }
     for (bool returned = stopWork.join(std::chrono::milliseconds {0}); !returned; returned = stopWork.join(kStopCheckInterval))
     {
-      if (transport::http::HttpServerRuntimeAccess::runsOnThreadOfShutDownRuntime(runtime))
+      if (waitedForOnShutDownRuntime())
       {
         return false;
       }
     }
     return true;
+  }
+
+  /// True when the stop() in progress waits for the calling thread once the
+  /// runtime the HTTP runtime runs on is shut down, so a call on it must not
+  /// wait for that stop(): one of the runtime's own threads, which that stop()
+  /// waits to be joined, or a thread inside the runtime's shutdown() - the
+  /// code it runs or an object it destroys - whose end that stop() waits for.
+  auto waitedForOnShutDownRuntime() const -> bool
+  {
+    if (transport::http::HttpServerRuntimeAccess::runsOnThreadOfShutDownRuntime(runtime))
+    {
+      return true;
+    }
+    const std::shared_ptr<runtime::Runtime> resolved = runtime.effectiveRuntime();
+    return resolved != nullptr && runtime::RuntimeIoAccess::runningInShutdown(*resolved);
   }
 
   /// The steps of the stop() that ends the run.
@@ -883,7 +977,7 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
     try
     {
       beginStopOfAllServers();
-      abandonStatelessReentries();
+      abandonStatelessDeferred();
     }
     catch (...)
     {
@@ -908,8 +1002,7 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
   /// start() resets. Throws std::logic_error instead when called by that stop(),
   /// or from inside the work it waits for (isCallingThreadInside()) while it
   /// ends the run, and std::runtime_error once the runtime is shut down when
-  /// called on one of the runtime's own threads: that stop() waits until those
-  /// threads are joined.
+  /// that stop() waits for the calling thread (waitedForOnShutDownRuntime()).
   auto awaitStopInProgress() -> void
   {
     if (stopWork.isCurrentThreadActive())
@@ -922,7 +1015,7 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
       {
         throw std::logic_error(std::string(kName) + "::start: called from inside the work of a stop() in progress");
       }
-      if (transport::http::HttpServerRuntimeAccess::runsOnThreadOfShutDownRuntime(runtime))
+      if (waitedForOnShutDownRuntime())
       {
         throw std::runtime_error(std::string(kName) + "::start: the runtime is shut down");
       }
@@ -1114,188 +1207,366 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
     return sessionRegistry->singleServer;
   }
 
-  /// Returns the shared stateless ("modern") server instance, creating and
-  /// publishing it race-safely on first use. One instance serves all modern
-  /// requests concurrently; server-side outbound messages target the
-  /// request-scoped SSE stream via context.streamId (a message without one
-  /// has no target and is dropped — row G-25).
-  ///
-  /// Single-flight creation (the concurrency suite asserts factoryCount == 1
-  /// under 8 simultaneous first requests) comes from the registry state: the
-  /// statelessCreating reservation. The user's factory and Server::start()
-  /// run outside every lock (row G-24); a request that finds the reservation
-  /// taken waits for the publication on its own thread.
-  ///
-  /// This is the blocking form: callers that must have a server synchronously
-  /// and cannot defer (notifications, responses). The request path uses
-  /// loadStatelessServerForRequest, which defers instead of waiting (ruling 5:
-  /// the request path never blocks on the publication). A creation either form
-  /// makes re-enters the requests deferred behind it.
-  auto loadStatelessServer() -> std::shared_ptr<Server>
+  auto loadPublishedStatelessServer() const -> std::shared_ptr<Server>
   {
-    const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
-    for (;;)
-    {
-      {
-        const std::scoped_lock lock(registry->mutex);
-        if (registry->statelessServer != nullptr)
-        {
-          return registry->statelessServer;
-        }
-        if (!registry->statelessCreating)
-        {
-          registry->statelessCreating = true;
-          break;
-        }
-      }
-
-      // Another thread is creating: wait for the publication. The creator
-      // runs the factory and start() outside every lock, so publication
-      // cannot happen under this mutex.
-      std::unique_lock lock(registry->mutex);
-      registry->statelessPublished.wait(lock, [registry]() -> bool { return registry->statelessServer != nullptr || !registry->statelessCreating; });
-    }
-
-    return createStatelessServerThenReenter();
+    const std::scoped_lock lock(sessionRegistry->mutex);
+    return sessionRegistry->statelessServer;
   }
 
-  /// The creator's work: build, wire and start the stateless server outside
-  /// every lock (row G-24), then publish it. Throws if creation fails; the
-  /// statelessCreating reservation is cleared so another request can retry.
-  auto createAndPublishStatelessServer() -> std::shared_ptr<Server>
+  /// What became of a stateless message when the creation of the stateless server dealt with it
+  /// (createStatelessServerFor()).
+  struct StatelessOutcome
   {
-    const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
-    std::shared_ptr<Server> candidate;
-    try
-    {
-      candidate = createServerWithSharedPools();
-      const std::shared_ptr<TransportHandle> handle = transportHandle;
-      candidate->setOutboundMessageSender(
-        [handle](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
-        {
-          // Server-initiated messages are best-effort: a stream that is gone
-          // (terminated, expired, overflowed) or a closed runner drops them.
-          // A stateless message is addressed to its request stream; without
-          // one it has no target on the wire — the modern revision has no
-          // session and no session-less GET stream — so it is dropped instead
-          // of queued under the key a session-less legacy GET drains
-          // (row G-25).
-          if (!msgContext.streamId.has_value())
-          {
-            return;
-          }
-          static_cast<void>(handle->use([&msgContext, &message](transport::http::StreamableHttpServer &server) -> bool
-                                        { return server.enqueueServerMessageToStream(*msgContext.streamId, message); }));
-        });
-
-      // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
-      candidate->start();
-    }
-    catch (...)
-    {
-      {
-        const std::scoped_lock lock(registry->mutex);
-        registry->statelessCreating = false;
-      }
-      registry->statelessPublished.notify_all();
-      throw;
-    }
-
-    std::shared_ptr<Server> published;
-    bool publishedWhileStopping = false;
-    {
-      const std::scoped_lock lock(registry->mutex);
-      registry->statelessServer = std::move(candidate);
-      published = registry->statelessServer;
-      registry->statelessCreating = false;
-      publishedWhileStopping = registry->serversStopping;
-    }
-    registry->statelessPublished.notify_all();
-
-    if (publishedWhileStopping)
-    {
-      beginStopOf(*published);
-    }
-    return published;
-  }
-
-  /// The creator's exits: after the creation succeeded or failed, the
-  /// requests deferred behind it are re-entered - on success they proceed
-  /// with the published server, on failure the first retries the creation.
-  /// Rethrows the failure of the creation.
-  ///
-  /// The re-entry recursion (a re-entered request may become the next
-  /// creator) ends: each deferred request is re-entered once, and only a
-  /// failed creation makes one of them create again.
-  // NOLINTNEXTLINE(misc-no-recursion) - bounded, see above
-  auto createStatelessServerThenReenter() -> std::shared_ptr<Server>
-  {
-    std::shared_ptr<Server> published;
+    /// Handed to the server; false when the creation failed or the runner's stop had begun.
+    bool handedOn = false;
+    /// The result the dispatch of a request handed on returned, for its sender to deliver.
+    std::optional<transport::http::StreamableRequestResult> result;
+    /// The failure of the creation the message started or waited for.
     std::exception_ptr failure;
-    try
-    {
-      published = createAndPublishStatelessServer();
-    }
-    catch (...)
-    {
-      failure = std::current_exception();
-    }
+  };
 
-    runStatelessReentries();
-    if (failure != nullptr)
-    {
-      std::rethrow_exception(failure);
-    }
-    return published;
-  }
-
-  /// Re-enters the dispatch of the requests deferred while the stateless
-  /// server was being created. A returned error result (the retry failed) is
-  /// delivered through the resume, a deferred one (the kickoff) by the
-  /// completion.
-  // NOLINTNEXTLINE(misc-no-recursion) - bounded, see createStatelessServerThenReenter
-  auto runStatelessReentries() -> void
+  /// Hands a stateless notification to the stateless server without waiting for another
+  /// thread's creation of it: the published server gets it at once; while another thread
+  /// creates the server, it is deferred behind that creation, unless
+  /// kMaxDeferredStatelessNotifications wait there already; otherwise this call creates the
+  /// server (handleStatelessRequest() describes the creation). False when the notification is
+  /// refused: too many wait, or the creation this call made failed or met the runner's stop.
+  auto deliverStatelessNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool
   {
-    std::vector<SessionRegistry::StatelessReentry> reentries;
-    {
-      const std::scoped_lock lock(sessionRegistry->mutex);
-      reentries.swap(sessionRegistry->statelessReentries);
-    }
-    for (const SessionRegistry::StatelessReentry &reentry : reentries)
-    {
-      std::optional<transport::http::StreamableRequestResult> result = handleDeferrableRequest(reentry.context, reentry.request, reentry.resume);
-      if (result.has_value())
-      {
-        reentry.resume(std::move(*result));
-      }
-    }
-  }
-
-  /// The request-path form of loadStatelessServer (ruling 5): returns the
-  /// published server, or - when another thread is creating it - defers the
-  /// request behind the creation and returns nullptr, so the request does not
-  /// block its thread on the publication condition variable.
-  // NOLINTNEXTLINE(misc-no-recursion) - bounded, see createStatelessServerThenReenter
-  auto loadStatelessServerForRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const transport::http::StreamableRequestResume &resume)
-    -> std::shared_ptr<Server>
-  {
+    std::shared_ptr<Server> server;
     {
       const std::scoped_lock lock(sessionRegistry->mutex);
       if (sessionRegistry->statelessServer != nullptr)
       {
-        return sessionRegistry->statelessServer;
+        server = sessionRegistry->statelessServer;
       }
-      if (sessionRegistry->statelessCreating)
+      else if (sessionRegistry->statelessCreating)
       {
-        sessionRegistry->statelessReentries.push_back(SessionRegistry::StatelessReentry {context, request, resume});
-        return nullptr;
+        if (sessionRegistry->statelessDeferredNotifications >= kMaxDeferredStatelessNotifications)
+        {
+          return false;
+        }
+        sessionRegistry->statelessDeferred.emplace_back(SessionRegistry::StatelessNotification {context, notification});
+        ++sessionRegistry->statelessDeferredNotifications;
+        return true;
       }
-      sessionRegistry->statelessCreating = true;
+      else
+      {
+        sessionRegistry->statelessCreating = true;
+      }
     }
 
-    // This request is the creator: the factory and start() run outside every
-    // lock (row G-24).
-    return createStatelessServerThenReenter();
+    if (server != nullptr)
+    {
+      postNotificationHandler(server, context, notification);
+      return true;
+    }
+    return createStatelessServerFor(SessionRegistry::StatelessNotification {context, notification}).handedOn;
+  }
+
+  /// The stateless ("modern") request path (ruling 5). One stateless server instance serves all
+  /// modern requests concurrently; server-side outbound messages target the request-scoped SSE
+  /// stream via context.streamId (a message without one has no target and is dropped — row
+  /// G-25). Single-flight creation (the concurrency suite asserts factoryCount == 1 under 8
+  /// simultaneous first requests) comes from the registry state: the statelessCreating
+  /// reservation. The user's factory and Server::start() run outside every lock (row G-24), on
+  /// the thread of the message that took the reservation (createStatelessServerFor()). No thread
+  /// waits for another's creation: a request or a notification that finds the reservation taken
+  /// is deferred behind it, and the creator hands it on; such a request returns nullopt here and
+  /// gets its answer through @p resume.
+  auto handleStatelessRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const transport::http::StreamableRequestResume &resume)
+    -> std::optional<transport::http::StreamableRequestResult>
+  {
+    std::shared_ptr<Server> server;
+    {
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      if (sessionRegistry->statelessServer != nullptr)
+      {
+        server = sessionRegistry->statelessServer;
+      }
+      else if (sessionRegistry->statelessCreating)
+      {
+        sessionRegistry->statelessDeferred.emplace_back(SessionRegistry::StatelessReentry {context, request, resume});
+        return std::nullopt;
+      }
+      else
+      {
+        sessionRegistry->statelessCreating = true;
+      }
+    }
+
+    if (server != nullptr)
+    {
+      return dispatchStatelessRequest(server, context, request, resume);
+    }
+    StatelessOutcome created = createStatelessServerFor(SessionRegistry::StatelessReentry {context, request, resume});
+    if (created.failure != nullptr)
+    {
+      std::rethrow_exception(created.failure);
+    }
+    if (!created.handedOn)
+    {
+      // The runner's stop had begun: answered as the stop answers a request deferred behind the
+      // creation (answerAbandoned()), through its resume.
+      resume(shuttingDownResult(request.id));
+      return std::nullopt;
+    }
+    return std::move(created.result);
+  }
+
+  /// Dispatches a stateless request to @p server: `subscriptions/listen`, which is long-lived and
+  /// must not block a Router completion worker, opens its request-scoped stream; any other
+  /// request is checked against its headers and kicked off. The result to deliver, or nullopt
+  /// when the request's completion delivers it.
+  auto dispatchStatelessRequest(const std::shared_ptr<Server> &server,
+                                const jsonrpc::RequestContext &context,
+                                const jsonrpc::Request &request,
+                                const transport::http::StreamableRequestResume &resume) -> std::optional<transport::http::StreamableRequestResult>
+  {
+    if (request.method == kSubscriptionsListenMethod)
+    {
+      return openListenStream(server, context, request);
+    }
+    if (const std::optional<std::string> violation = server->validateRequestHeaders(context, request); violation.has_value())
+    {
+      transport::http::StreamableRequestResult result;
+      result.response = jsonrpc::makeErrorResponse(jsonrpc::makeHeaderMismatchError(std::nullopt, *violation), request.id);
+      return result;
+    }
+    kickOffServerRequest(server, context, request, resume, /*newSession=*/nullptr);
+    return std::nullopt;
+  }
+
+  /// The creation of the stateless server, on the thread of the message that took the
+  /// statelessCreating reservation (@p own). It builds and starts the server outside every lock
+  /// (row G-24), hands it @p own and then the messages deferred behind the creation, in the
+  /// order they came, and publishes it under the registry's mutex once none is deferred any more:
+  /// a message that comes after the publication overtakes none deferred before it. A creation
+  /// that fails calls the factory once: it fails @p own and every message deferred behind it
+  /// (failDeferred()), and the next message that comes starts a new creation. Once the runner's
+  /// stop has begun the creation hands nothing more to the server, by one rule for @p own and the
+  /// deferred messages: @p own is not handed on, and the deferred ones are answered as the stop
+  /// answers them (answerAbandoned()). The reservation is released on every exit. Returns what
+  /// became of @p own; what became of a deferred message is delivered to it (settleDeferred()).
+  auto createStatelessServerFor(const SessionRegistry::StatelessMessage &own) -> StatelessOutcome
+  {
+    StatelessOutcome failed;
+    std::shared_ptr<Server> candidate;
+    try
+    {
+      candidate = buildStatelessServer();
+    }
+    catch (...)
+    {
+      failed.failure = std::current_exception();
+    }
+    if (candidate != nullptr)
+    {
+      return handOnThenPublish(candidate, own);
+    }
+    failDeferred(failed.failure);
+    return failed;
+  }
+
+  /// Builds the stateless server and starts it, outside every lock (row G-24): nothing is handed
+  /// to it before it is started.
+  auto buildStatelessServer() -> std::shared_ptr<Server>
+  {
+    std::shared_ptr<Server> candidate = createServerWithSharedPools();
+    const std::shared_ptr<TransportHandle> handle = transportHandle;
+    candidate->setOutboundMessageSender(
+      [handle](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
+      {
+        // Server-initiated messages are best-effort: a stream that is gone
+        // (terminated, expired, overflowed) or a closed runner drops them.
+        // A stateless message is addressed to its request stream; without
+        // one it has no target on the wire — the modern revision has no
+        // session and no session-less GET stream — so it is dropped instead
+        // of queued under the key a session-less legacy GET drains
+        // (row G-25).
+        if (!msgContext.streamId.has_value())
+        {
+          return;
+        }
+        static_cast<void>(handle->use([&msgContext, &message](transport::http::StreamableHttpServer &server) -> bool
+                                      { return server.enqueueServerMessageToStream(*msgContext.streamId, message); }));
+      });
+    candidate->start();
+    return candidate;
+  }
+
+  /// Hands @p first, the message the creation of @p candidate was made for, to that started
+  /// server unless the runner's stop has begun, then the messages deferred behind the creation,
+  /// and publishes it (handOnDeferredThenPublish()). A server that the runner's stop overtook is
+  /// not published: it stops without a wait on this thread (stopOvertakenServer()), as the handler
+  /// of a message handed to it may be that stop. Returns what became of @p first.
+  auto handOnThenPublish(const std::shared_ptr<Server> &candidate, const SessionRegistry::StatelessMessage &first) -> StatelessOutcome
+  {
+    StatelessOutcome outcome;
+    bool stopping = false;
+    {
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      stopping = sessionRegistry->serversStopping;
+    }
+    if (!stopping)
+    {
+      outcome.handedOn = true;
+      outcome.result = handOnStateless(candidate, first);
+    }
+
+    std::deque<SessionRegistry::StatelessMessage> abandoned;
+    if (const std::optional<std::uint64_t> stopId = handOnDeferredThenPublish(candidate, abandoned); stopId.has_value())
+    {
+      stopOvertakenServer(*candidate, *stopId);
+      answerAbandoned(abandoned);
+    }
+    return outcome;
+  }
+
+  /// Hands the messages deferred behind the creation of @p candidate to it, first in, first out,
+  /// and publishes it - releasing the reservation - under the registry's mutex once none is
+  /// deferred any more. Once the runner's stop has begun it releases the reservation without
+  /// publishing @p candidate, which a later start() would find stopped: it keeps it as stopping
+  /// instead, where the runner's stop() finds it, and returns the id it is kept under;
+  /// @p abandoned then holds the messages it was not handed.
+  auto handOnDeferredThenPublish(const std::shared_ptr<Server> &candidate, std::deque<SessionRegistry::StatelessMessage> &abandoned) -> std::optional<std::uint64_t>
+  {
+    for (;;)
+    {
+      std::optional<SessionRegistry::StatelessMessage> deferred;
+      {
+        const std::scoped_lock lock(sessionRegistry->mutex);
+        if (sessionRegistry->serversStopping)
+        {
+          sessionRegistry->statelessCreating = false;
+          abandoned = sessionRegistry->takeAllDeferredLocked();
+          return sessionRegistry->keepStoppingLocked(candidate);
+        }
+        if (sessionRegistry->statelessDeferred.empty())
+        {
+          sessionRegistry->statelessServer = candidate;
+          sessionRegistry->statelessCreating = false;
+          return std::nullopt;
+        }
+        deferred = sessionRegistry->takeFirstDeferredLocked();
+      }
+      StatelessOutcome outcome;
+      outcome.handedOn = true;
+      outcome.result = handOnStateless(candidate, *deferred);
+      settleDeferred(*deferred, std::move(outcome));
+    }
+  }
+
+  /// After a creation that failed with @p failure: releases the reservation and takes every
+  /// message deferred behind the creation under the registry's mutex, then settles each one
+  /// outside it with that failure (settleDeferred()), without another creation: a request is
+  /// answered with an error, a notification is reported and dropped. The next message that comes
+  /// starts a new creation. Once the runner's stop has begun they are answered as the stop answers
+  /// them instead (answerAbandoned()).
+  auto failDeferred(const std::exception_ptr &failure) const -> void
+  {
+    std::deque<SessionRegistry::StatelessMessage> deferred;
+    bool stopping = false;
+    {
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      sessionRegistry->statelessCreating = false;
+      deferred = sessionRegistry->takeAllDeferredLocked();
+      stopping = sessionRegistry->serversStopping;
+    }
+    if (stopping)
+    {
+      answerAbandoned(deferred);
+      return;
+    }
+    for (const SessionRegistry::StatelessMessage &message : deferred)
+    {
+      StatelessOutcome outcome;
+      outcome.failure = failure;
+      settleDeferred(message, std::move(outcome));
+    }
+  }
+
+  /// Hands @p message to @p server, the stateless server its creator started. Returns a
+  /// request's result for its sender to deliver. What the dispatch throws is reported and
+  /// answered with an error, as handleDeferrableRequest() answers it, so the creator goes on with
+  /// the next message.
+  auto handOnStateless(const std::shared_ptr<Server> &server, const SessionRegistry::StatelessMessage &message) -> std::optional<transport::http::StreamableRequestResult>
+  {
+    const auto *const reentry = std::get_if<SessionRegistry::StatelessReentry>(&message);
+    try
+    {
+      if (reentry == nullptr)
+      {
+        const auto &deferred = std::get<SessionRegistry::StatelessNotification>(message);
+        postNotificationHandler(server, deferred.context, deferred.notification);
+        return std::nullopt;
+      }
+      return dispatchStatelessRequest(server, reentry->context, reentry->request, reentry->resume);
+    }
+    catch (...)
+    {
+      sdk::reportError(options.transportOptions.http.errorReporter, kName, describe(std::current_exception()));
+    }
+    if (reentry == nullptr)
+    {
+      return std::nullopt;
+    }
+    return internalErrorResult(reentry->request.id);
+  }
+
+  /// Delivers what became of @p message, deferred behind the stateless server's creation, the way
+  /// the dispatch of its POST would have: a request's result or error through its resume; a
+  /// notification not handed on is dropped, its POST being answered already, and reported when
+  /// the creation it waited for failed.
+  auto settleDeferred(const SessionRegistry::StatelessMessage &message, StatelessOutcome outcome) const -> void
+  {
+    const auto &errorReporter = options.transportOptions.http.errorReporter;
+    if (const auto *const reentry = std::get_if<SessionRegistry::StatelessReentry>(&message))
+    {
+      if (outcome.failure != nullptr)
+      {
+        sdk::reportError(errorReporter, kName, describe(outcome.failure));
+        reentry->resume(internalErrorResult(reentry->request.id));
+      }
+      else if (!outcome.handedOn)
+      {
+        reentry->resume(shuttingDownResult(reentry->request.id));
+      }
+      else if (outcome.result.has_value())
+      {
+        reentry->resume(std::move(*outcome.result));
+      }
+      return;
+    }
+    if (outcome.failure != nullptr)
+    {
+      sdk::reportError(errorReporter, kName, std::string(kDroppedStatelessNotification) + ": " + describe(outcome.failure));
+    }
+  }
+
+  /// The message of @p failure, for the error reporter.
+  static auto describe(const std::exception_ptr &failure) -> std::string
+  {
+    try
+    {
+      std::rethrow_exception(failure);
+    }
+    catch (const std::exception &error)
+    {
+      return error.what();
+    }
+    catch (...)
+    {
+      return "unknown error";
+    }
+  }
+
+  /// The answer to a request whose dispatch failed; the reason went to the error reporter.
+  static auto internalErrorResult(const jsonrpc::RequestId &requestId) -> transport::http::StreamableRequestResult
+  {
+    transport::http::StreamableRequestResult result;
+    result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), requestId);
+    return result;
   }
 
   /// The server for the next session, single or stateless instance: the one
@@ -1322,20 +1593,10 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
   // acknowledgment travels in preResponseMessages — the transport writes it
   // as the stream's first event — and subsequent notifications are pushed
   // through the stream-backed sink.
-  // NOLINTNEXTLINE(misc-no-recursion) - bounded, see createStatelessServerThenReenter
-  auto handleListenStreamRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const transport::http::StreamableRequestResume &resume)
+  auto openListenStream(const std::shared_ptr<Server> &statelessServerInstance, const jsonrpc::RequestContext &context, const jsonrpc::Request &request)
     -> std::optional<transport::http::StreamableRequestResult>
   {
     transport::http::StreamableRequestResult result;
-
-    // Single-flight (ruling 5): a listen request that arrives while the
-    // stateless server is being created defers - its re-entry is registered -
-    // instead of blocking its thread on the publication condition variable.
-    const std::shared_ptr<Server> statelessServerInstance = loadStatelessServerForRequest(context, request, resume);
-    if (!statelessServerInstance)
-    {
-      return std::nullopt;
-    }
 
     // Each listen POST has its own transport stream (context.streamId): two
     // callers may use the same request id at once, and the registry keys
@@ -1509,7 +1770,7 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
     server->core_->asyncHandleRequest(context, request, std::move(completion));
   }
 
-  // NOLINTNEXTLINE(readability-function-cognitive-complexity, misc-no-recursion) - the recursion is bounded, see createStatelessServerThenReenter
+  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
   auto handleDeferrableRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const transport::http::StreamableRequestResume &resume)
     -> std::optional<transport::http::StreamableRequestResult>
   {
@@ -1523,31 +1784,7 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
       // concurrently, with no session lookup, issuance, or replay.
       if (transport::http::isModernProtocolVersion(context.protocolVersion))
       {
-        // Subscriptions: `subscriptions/listen` is long-lived and must not
-        // block a Router completion worker; open the request-scoped stream.
-        if (request.method == kSubscriptionsListenMethod)
-        {
-          return handleListenStreamRequest(context, request, resume);
-        }
-
-        // Single-flight (ruling 5): a request that finds the stateless server
-        // being created defers (its re-entry is registered) instead of waiting
-        // on the publication.
-        const std::shared_ptr<Server> statelessServerInstance = loadStatelessServerForRequest(context, request, resume);
-        if (statelessServerInstance == nullptr)
-        {
-          return std::nullopt;
-        }
-
-        if (const std::optional<std::string> violation = statelessServerInstance->validateRequestHeaders(context, request); violation.has_value())
-        {
-          transport::http::StreamableRequestResult result;
-          result.response = jsonrpc::makeErrorResponse(jsonrpc::makeHeaderMismatchError(std::nullopt, *violation), request.id);
-          return result;
-        }
-
-        kickOffServerRequest(statelessServerInstance, context, request, resume, /*newSession=*/nullptr);
-        return std::nullopt;
+        return handleStatelessRequest(context, request, resume);
       }
 
       const bool isInitializeRequest = (request.method == "initialize");
@@ -1674,10 +1911,16 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
         // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
         candidate->start();
 
-        bool publishedWhileStopping = false;
+        // Once the runner's stop has begun the server is not published, as the stateless
+        // server is not (handOnDeferredThenPublish()): it is kept as stopping instead.
+        std::optional<std::uint64_t> stopId;
         {
           const std::scoped_lock lock(sessionRegistry->mutex);
-          if (sessionRegistry->singleServer != nullptr)
+          if (sessionRegistry->serversStopping)
+          {
+            stopId = sessionRegistry->keepStoppingLocked(candidate);
+          }
+          else if (sessionRegistry->singleServer != nullptr)
           {
             // Another thread published first — use theirs and discard ours
             server = sessionRegistry->singleServer;
@@ -1686,10 +1929,15 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
           {
             sessionRegistry->singleServer = candidate;
             server = candidate;
-            publishedWhileStopping = sessionRegistry->serversStopping;
           }
         }
 
+        if (stopId.has_value())
+        {
+          // Answered as the stop answers a request it gives up.
+          stopOvertakenServer(*candidate, *stopId);
+          return shuttingDownResult(request.id);
+        }
         if (server != candidate)
         {
           try
@@ -1700,10 +1948,6 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
           {
             ::detail::suppressException();
           }
-        }
-        else if (publishedWhileStopping)
-        {
-          beginStopOf(*candidate);
         }
       }
 
@@ -1773,12 +2017,12 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
 
     try
     {
-      // Stateless ("modern") notifications share the single server instance.
+      // Stateless ("modern") notifications share the single server instance; one that comes
+      // while another thread creates it is answered at once and delivered by that creation,
+      // unless too many wait there already.
       if (transport::http::isModernProtocolVersion(context.protocolVersion))
       {
-        const std::shared_ptr<Server> statelessServerInstance = loadStatelessServer();
-        postNotificationHandler(statelessServerInstance, context, notification);
-        return true;
+        return deliverStatelessNotification(context, notification);
       }
 
       std::shared_ptr<Server> server;
@@ -1823,11 +2067,14 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
 
     try
     {
-      // Stateless ("modern") responses share the single server instance.
+      // Stateless ("modern") responses share the single server instance. A stateless server
+      // never sends a request (Server::Core::sendRequest() refuses one for a modern context), so
+      // a response answers nothing on a server that is not published yet: it is refused without
+      // creating the server and without waiting for another thread's creation of it.
       if (transport::http::isModernProtocolVersion(context.protocolVersion))
       {
-        const std::shared_ptr<Server> statelessServerInstance = loadStatelessServer();
-        return statelessServerInstance->handleResponse(context, response);
+        const std::shared_ptr<Server> published = loadPublishedStatelessServer();
+        return published != nullptr && published->handleResponse(context, response);
       }
 
       std::shared_ptr<Server> server;

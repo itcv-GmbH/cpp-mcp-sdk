@@ -8,11 +8,17 @@ Inputs:
 - `ctest --output-junit` files: one <testcase> per CTest test (executable granularity);
 - Catch2 JUnit files written by the test executables themselves (one <testcase> per
   test case or leaf section, named "<case>" or "<case>/<section>/...");
-- conformance runner output (`-o <dir>`): one `checks.json` per scenario run.
+- conformance runner output (`-o <dir>`): one `checks.json` per scenario run;
+- for the lanes whose results are not test cases (plan .mydocs/plans/plan-concurrency-model.md,
+  section 9.1): the policy record of `check_concurrency_policy.py --record` (L7), the records of
+  `mcp_sdk_bench_roundtrip --out` and the baseline record they are compared with (L9), and the
+  repeat count and sanitizer of a soak's ctest run (L8).
 
-A scenario that names a "case" is resolved only from Catch2 per-case results; a passing
-case whose executable failed under CTest is recorded as "fail". A scenario without a
-"case" is resolved from CTest, or from conformance output when its test is
+A scenario whose "test" is "policy:<check>", "bench:<check>" or "soak:<label>" is resolved from
+those inputs alone (DERIVED_PREFIXES; its "case" is its statement and is not looked up). Any
+other scenario that names a "case" is resolved only from Catch2 per-case results; a passing
+case whose executable failed under CTest is recorded as "fail". A scenario without a "case" is
+resolved from CTest, or from conformance output when its test is
 "conformance:<leg>:<scenario>". Anything not found is recorded as "not-run", except
 for scenarios whose registry state is "planned" (no test exists) or "prefix" (lanes
 leave [cm-prefix] cases out): planned scenarios are never recorded, and a prefix
@@ -31,7 +37,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "checks"))
@@ -43,6 +49,26 @@ CONFORMANCE_PREFIX = "conformance:"
 CONFORMANCE_DIR_RE = re.compile(r"^(?P<name>.+)-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$")
 CONFORMANCE_LEGS = (("authorization-server-", "authorization-server"), ("server-", "server"))
 RESULT_ORDER = {"pass": 0, "skipped": 1, "fail": 2}
+
+POLICY_PREFIX = "policy:"
+BENCH_PREFIX = "bench:"
+SOAK_PREFIX = "soak:"
+DERIVED_PREFIXES = (POLICY_PREFIX, BENCH_PREFIX, SOAK_PREFIX)
+
+BENCH_TOOL = "mcp_sdk_bench_roundtrip"
+# The scenarios of a full run (tests/perf/README.md): transport x method x concurrency.
+BENCH_SCENARIOS = tuple((transport, method, concurrency) for transport in ("stdio", "http") for method in ("ping", "tools/call") for concurrency in (1, 64))
+# Decision D12 (row CM-17): at 64 concurrent requests at most 10 % lower throughput and 10 % higher
+# median latency than the baseline, compared only between records of one machine and build type.
+BENCH_COMPARED_CONCURRENCY = 64
+BENCH_THROUGHPUT_FLOOR = 0.9
+BENCH_P50_CEILING = 1.1
+BENCH_COMPARABLE_FIELDS = ("os", "hardware_concurrency", "build_type")
+BENCH_NO_FAILURE = BENCH_PREFIX + "no-failure"
+BENCH_WITHIN_THRESHOLD = BENCH_PREFIX + "within-threshold"
+# Lane L8 (plan section 9.1): every test of the soak passes 200 runs in a row under ThreadSanitizer.
+SOAK_REPEAT = 200
+SOAK_SANITIZER = "thread"
 
 
 class EvidenceError(Exception):
@@ -210,6 +236,182 @@ def load_conformance(paths: Sequence[Path]) -> Dict[str, Result]:
     return {name: combine(results) for name, results in collected.items()}
 
 
+def _read_json_object(path: Path, what: str) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise EvidenceError(f"{path}: cannot read the {what}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise EvidenceError(f"{path}: the {what} must be a JSON object")
+    return data
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def load_policy(paths: Sequence[Path]) -> Dict[str, Result]:
+    """"policy:<check>" -> result, from the records of `check_concurrency_policy.py --record`."""
+    collected: Dict[str, List[Result]] = {}
+    for path in paths:
+        checks = _read_json_object(path, "policy record").get("checks")
+        if not isinstance(checks, dict) or not checks:
+            raise EvidenceError(f'{path}: a policy record needs the "checks" that check_concurrency_policy.py --record writes')
+        for name, check in checks.items():
+            result = check.get("result") if isinstance(check, dict) else None
+            if result not in ("pass", "fail"):
+                raise EvidenceError(f"{path}: the check {name!r} has no pass or fail result")
+            collected.setdefault(POLICY_PREFIX + name, []).append(Result(result, 0))
+    return {name: combine(results) for name, results in collected.items()}
+
+
+BenchRuns = Dict[Tuple[str, str, int], dict]
+
+
+def _load_bench(path: Path) -> Tuple[dict, BenchRuns]:
+    data = _read_json_object(path, "benchmark record")
+    if data.get("tool") != BENCH_TOOL or not isinstance(data.get("runs"), list):
+        raise EvidenceError(f'{path}: not a record of {BENCH_TOOL} (needs "tool" and "runs")')
+    if not _is_int(data.get("background_errors")):
+        raise EvidenceError(f'{path}: "background_errors" must be an integer')
+    runs: BenchRuns = {}
+    for index, run in enumerate(data["runs"]):
+        if not isinstance(run, dict) or not isinstance(run.get("latency_ms"), dict):
+            raise EvidenceError(f"{path}: runs[{index}] is malformed")
+        key = (run.get("transport"), run.get("method"), run.get("concurrency"))
+        if (
+            not isinstance(key[0], str)
+            or not isinstance(key[1], str)
+            or not _is_int(key[2])
+            or not _is_int(run.get("requests"))
+            or not _is_number(run.get("throughput_rps"))
+            or not _is_number(run["latency_ms"].get("p50"))
+        ):
+            raise EvidenceError(f"{path}: runs[{index}] is malformed")
+        if key in runs:
+            raise EvidenceError(f"{path}: runs[{index}] repeats {key[0]} {key[1]} at {key[2]}")
+        runs[key] = run
+    return data, runs
+
+
+def evaluate_bench(paths: Sequence[Path], baseline: Optional[Path]) -> Tuple[Dict[str, Result], List[str]]:
+    """BENCH_NO_FAILURE and, with a baseline record, BENCH_WITHIN_THRESHOLD, with the reasons of a failure.
+
+    The benchmark writes a record only when no request of its run failed (it exits 1 without one,
+    tests/perf/README.md), so no-failure needs every scenario of a full set in each record and no
+    background error. within-threshold needs records of full runs (no --quick) that agree on
+    BENCH_COMPARABLE_FIELDS with the baseline, and each transport and method at 64 concurrent requests
+    within the thresholds of decision D12."""
+    if not paths:
+        return {}, []
+    records = [(path, *_load_bench(path)) for path in paths]
+    failures: List[str] = []
+    for path, data, runs in records:
+        missing = [f"{transport} {method} at {concurrency}" for transport, method, concurrency in BENCH_SCENARIOS if runs.get((transport, method, concurrency), {}).get("requests", 0) <= 0]
+        if missing:
+            failures.append(f"{BENCH_NO_FAILURE}: {path.name} has no requests for {', '.join(missing)}")
+        if data["background_errors"] != 0:
+            failures.append(f"{BENCH_NO_FAILURE}: {path.name} reports {data['background_errors']} background errors")
+    results = {BENCH_NO_FAILURE: Result("fail" if failures else "pass", 0)}
+    if baseline is None:
+        return results, failures
+    base, base_runs = _load_bench(baseline)
+    outside: List[str] = []
+    for path, data in [(baseline, base)] + [(path, data) for path, data, _ in records]:
+        if data.get("quick") is not False:
+            outside.append(f"{BENCH_WITHIN_THRESHOLD}: {path.name} is not the record of a full run")
+    for path, data, runs in records:
+        for field in BENCH_COMPARABLE_FIELDS:
+            if data.get(field) != base.get(field):
+                outside.append(f"{BENCH_WITHIN_THRESHOLD}: {path.name} has {field} {data.get(field)!r}, the baseline {base.get(field)!r}")
+        for transport, method, concurrency in BENCH_SCENARIOS:
+            if concurrency != BENCH_COMPARED_CONCURRENCY:
+                continue
+            now, then = runs.get((transport, method, concurrency)), base_runs.get((transport, method, concurrency))
+            where = f"{BENCH_WITHIN_THRESHOLD}: {path.name}: {transport} {method} at {concurrency}"
+            if now is None or then is None:
+                outside.append(f"{where}: no run in {'the record' if now is None else 'the baseline'}")
+                continue
+            if now["throughput_rps"] < BENCH_THROUGHPUT_FLOOR * then["throughput_rps"]:
+                outside.append(f"{where}: {now['throughput_rps']:.0f} req/s, below {BENCH_THROUGHPUT_FLOOR} x {then['throughput_rps']:.0f}")
+            if now["latency_ms"]["p50"] > BENCH_P50_CEILING * then["latency_ms"]["p50"]:
+                outside.append(f"{where}: median {now['latency_ms']['p50']:.3f} ms, above {BENCH_P50_CEILING} x {then['latency_ms']['p50']:.3f}")
+    results[BENCH_WITHIN_THRESHOLD] = Result("fail" if outside else "pass", 0)
+    return results, failures + outside
+
+
+def load_ctest_labels(paths: Sequence[Path]) -> Dict[str, Set[str]]:
+    """CTest test name -> its labels (the "cmake_labels" property of `ctest --output-junit`)."""
+    labels: Dict[str, Set[str]] = {}
+    for path in paths:
+        for suite in _suites(_parse_xml(path)):
+            for testcase in suite.findall("testcase"):
+                name = testcase.get("name")
+                if not name:
+                    continue
+                found = labels.setdefault(name, set())
+                for prop in testcase.iter("property"):
+                    if prop.get("name") == "cmake_labels":
+                        found.update(label for label in (prop.get("value") or "").split(";") if label)
+    return labels
+
+
+def evaluate_soak(ctest_paths: Sequence[Path], repeat: Optional[int], sanitizer: Optional[str], labels: Iterable[str]) -> Tuple[Dict[str, Result], List[str]]:
+    """"soak:<label>" -> result for each label, with the reasons of a failure.
+
+    It passes when every test of the soak's ctest run carries the label and passed (`ctest --repeat
+    until-fail:N` reports a test as failed when any of its runs failed), N is at least SOAK_REPEAT and
+    the build has the sanitizer SOAK_SANITIZER (plan section 9.1, lane L8). A lane without a repeat
+    count or without CTest results resolves nothing."""
+    ctest = load_ctest_junit(ctest_paths) if repeat is not None else {}
+    if not ctest:
+        return {}, []
+    test_labels = load_ctest_labels(ctest_paths)
+    total = combine(list(ctest.values()))
+    not_passed = sorted(test for test, result in ctest.items() if result.result != "pass")
+    results: Dict[str, Result] = {}
+    reasons: List[str] = []
+    for label in labels:
+        name = SOAK_PREFIX + label
+        found: List[str] = []
+        if repeat < SOAK_REPEAT:
+            found.append(f"{name}: each test ran at most {repeat} times, the soak needs {SOAK_REPEAT}")
+        if sanitizer != SOAK_SANITIZER:
+            found.append(f"{name}: the build's sanitizer is {sanitizer!r}, the soak needs {SOAK_SANITIZER!r}")
+        unlabelled = sorted(test for test in ctest if label not in test_labels.get(test, set()))
+        if unlabelled:
+            found.append(f"{name}: tests without the label {label!r}: {', '.join(unlabelled)}")
+        if not_passed:
+            found.append(f"{name}: tests that did not pass every run: {', '.join(not_passed)}")
+        results[name] = Result("fail" if found else "pass", total.duration_ms)
+        reasons.extend(found)
+    return results, reasons
+
+
+def derive_results(
+    scenarios: Sequence[Scenario],
+    *,
+    policy: Sequence[Path],
+    bench: Sequence[Path],
+    bench_baseline: Optional[Path],
+    repeat: Optional[int],
+    sanitizer: Optional[str],
+    ctest_paths: Sequence[Path],
+) -> Tuple[Dict[str, Result], List[str]]:
+    """The results of the DERIVED_PREFIXES scenarios of one lane run, and the reasons of their failures."""
+    derived = load_policy(policy)
+    bench_results, reasons = evaluate_bench(bench, bench_baseline)
+    derived.update(bench_results)
+    labels = sorted({scenario.test[len(SOAK_PREFIX) :] for scenario in scenarios if scenario.test.startswith(SOAK_PREFIX)})
+    soak_results, soak_reasons = evaluate_soak(ctest_paths, repeat, sanitizer, labels)
+    derived.update(soak_results)
+    return derived, reasons + soak_reasons
+
+
 # --------------------------------------------------------------------------- mapping
 
 
@@ -234,7 +436,10 @@ def resolve(
     catch2: Dict[str, List[Tuple[str, Result]]],
     conformance: Dict[str, Result],
     titles: Sequence[str],
+    derived: Optional[Dict[str, Result]] = None,
 ) -> Result:
+    if scenario.test.startswith(DERIVED_PREFIXES):
+        return (derived or {}).get(scenario.test, Result("not-run", 0))
     if scenario.case is not None:
         found = case_result(scenario.case, catch2.get(scenario.test, []), titles)
         if found is None:
@@ -264,6 +469,7 @@ def build_record(
     catch2: Dict[str, List[Tuple[str, Result]]],
     conformance: Dict[str, Result],
     titles: Sequence[str],
+    derived: Optional[Dict[str, Result]] = None,
 ) -> dict:
     if COMMIT_RE.match(commit) is None:
         raise EvidenceError(f"commit must be a full 40-character lowercase SHA, got {commit!r}")
@@ -273,7 +479,7 @@ def build_record(
     for scenario in sorted(scenarios, key=lambda item: item.id):
         if scenario.state == "planned" or not lane_matches(lane, scenario.lane):
             continue
-        found = resolve(scenario, ctest, catch2, conformance, titles)
+        found = resolve(scenario, ctest, catch2, conformance, titles, derived)
         if scenario.state == "prefix" and found.result == "not-run":
             continue
         entry = {"id": scenario.id, "result": found.result, "test": scenario.test, "duration_ms": found.duration_ms}
@@ -354,6 +560,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--ctest-junit", action="append", default=[], type=Path, help="ctest --output-junit file")
     parser.add_argument("--catch2-junit", action="append", default=[], type=Path, help="Catch2 JUnit file or directory")
     parser.add_argument("--conformance", action="append", default=[], type=Path, help="conformance -o directory or checks.json")
+    parser.add_argument("--policy", action="append", default=[], type=Path, help="policy record of check_concurrency_policy.py --record (L7)")
+    parser.add_argument("--bench", action="append", default=[], type=Path, help="record of mcp_sdk_bench_roundtrip --out (L9)")
+    parser.add_argument("--bench-baseline", type=Path, help="baseline record the --bench records are compared with (L9)")
+    parser.add_argument("--repeat", type=int, help="N of the soak's ctest --repeat until-fail:N (L8)")
+    parser.add_argument("--sanitizer", help="MCP_SDK_SANITIZER of the build under test (L8 needs thread)")
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root (registry and tests)")
     args = parser.parse_args(argv)
 
@@ -363,6 +574,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         scenarios = load_registry(root / "tests" / "extensions" / "registry", problems, root)
         if problems:
             raise EvidenceError("registry is invalid; run tools/checks/check_extension_scenarios.py:\n" + "\n".join(problems))
+        derived, reasons = derive_results(
+            scenarios,
+            policy=args.policy,
+            bench=args.bench,
+            bench_baseline=args.bench_baseline,
+            repeat=args.repeat,
+            sanitizer=args.sanitizer,
+            ctest_paths=args.ctest_junit,
+        )
         record = build_record(
             scenarios=scenarios,
             lane=args.lane,
@@ -378,11 +598,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             catch2=load_catch2_junit(args.catch2_junit),
             conformance=load_conformance(args.conformance),
             titles=known_titles(root, scenarios),
+            derived=derived,
         )
         write_once(args.out, record)
     except EvidenceError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    for reason in reasons:
+        print(f"NOTE: {reason}")
     counts: Dict[str, int] = {}
     for entry in record["scenarios"]:
         counts[entry["result"]] = counts.get(entry["result"], 0) + 1

@@ -60,6 +60,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`Session::handleInitializeResponse(response, onInitializedSent)`**: accepts the answer to `initialize` like the
   one-argument form and sends `notifications/initialized` through `Transport::asyncSend()` instead of waiting for
   the transport; the handler gets the outcome of that send, exactly once.
+- **Concurrency evidence**: the policy check (`tools/checks/check_concurrency_policy.py`) writes a record of named
+  checks (`--record`) and accepts `moved_from` for allow-list entries whose sites moved; the CI lint job writes lane
+  L7's evidence record. Lanes L8 and L9 are milestone lanes: the evidence gate checks their records when present
+  and reports them as not run otherwise.
 
 ### Fixed
 
@@ -173,6 +177,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the last `std::shared_ptr<Server>` made the SDK read freed memory once it returned. The request is now answered
   with the handler's own result and the server is freed when the handler has returned. Releasing the last
   `StreamableHttpServerRunner` handle inside a token verifier no longer frees the runner under the request either.
+- **Server runtime**: a `Server` whose `ServerConfiguration::routerOptionsOverride->runtime` named another runtime
+  than its own ran its request handlers on that runtime and its task work on its own; such a configuration is now
+  refused with `std::invalid_argument` when the server is constructed. An override that names no runtime, or the
+  server's own, is accepted; when neither `runtime` nor `sessionOptions.runtime` is set, the override's runtime is
+  the server's.
 - **Stdio server**:
   - A tool handler that waits for the client's reply, for example to `sampling/createMessage`, no longer deadlocks
     the server, and neither does `tasks/result` for a task whose work waits for the client.
@@ -182,6 +191,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     destroyed runner; dropping the last handle on the thread inside `run()` ends `run()` cleanly.
   - A moved-from `StdioServerRunner` no longer dereferences a null pointer: its `stop()` does nothing, and `run()`
     and `options()` throw `std::logic_error`, as for a moved-from `StreamableHttpServerRunner`.
+  - Move-assigning a `StdioServerRunner` left the replaced runner's `run()` reading and its server running with no
+    handle to stop it; the assignment now stops the replaced runner first, as its destructor does.
   - Frames written by the read loop and by the server's sender no longer interleave in attach mode, and a send after
     `run()` or `attach()` returned writes nothing to the stream it was given.
   - A `CombinedServerRunner` no longer leaves the HTTP half running when the stdio half fails to start, and no longer
@@ -190,7 +201,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   requests is in flight, and a request that spans a `DELETE` no longer re-creates stream or queue state for the
   deleted session. Two concurrent `initialize` requests with `maxSessionCount` 1 leave exactly one session and no
   orphan. A blocked `ServerFactory` no longer holds back the requests of other sessions. Messages of the stateless
-  server no longer reach a session-less legacy `GET`.
+  server no longer reach a session-less legacy `GET`. A stateless notification that arrives while the stateless
+  server is being created is answered `202` at once and delivered when the server is published; no thread waits for
+  the creation. At most 1024 such notifications wait; the next one is refused with `400`. The requests and
+  notifications that wait are handed to the server in the order they arrived, after the message that started the
+  creation, and none arriving later overtakes them (formerly the requests went first and the starting message last);
+  their handlers then run as other handlers do, side by side with more than one handler thread. A failed creation
+  calls the factory once: the waiting requests are answered with an error, and the waiting notifications are reported
+  to the error reporter and dropped (formerly `400`); the next message that arrives starts a new creation. Once the
+  runner's stop has begun, the creation hands nothing more to the server: a request is answered "Server is shutting
+  down.", a waiting notification is dropped, and the notification that started the creation is refused with `400`
+  (formerly it was still delivered). A stateless server, or the single server of a runner with `requireSessionId`
+  false, whose creation ends after the runner's `stop()`, for example one called inside the factory, is no longer kept
+  for the next `start()`, after which every request it got was answered "Server is shutting down."; the creation no
+  longer deadlocks when that `stop()` is called by the handler of a message it handed on. A stateless response no
+  longer creates the stateless server.
 - **HTTP server callbacks**: the scopes resolver, the token verifier and the stream-opened handler run without the
   transport's lock, so one that calls back into the transport no longer deadlocks, and a verification that waits no
   longer holds back every other request of the server. A `409` for a stream id in use, and a throwing stream-opened
@@ -202,6 +227,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Deferred HTTP answers**: a request whose verification was deferred could be answered with an empty `200`; an
   application answer with status 0 is now answered `500`. A request handler no longer starts after `stop()` has
   returned when its request's second pass was already on its way.
+- **HTTP server on a shut-down runtime**: a continuation, handler answer or second-pass result still queued for a
+  connection when its runtime shuts down is destroyed on the thread that shuts the runtime down; a continuation that
+  holds the runtime no longer keeps a shut-down runtime allocated. On an adopted runtime the shutdown leaves such work
+  to the application's `io_context`, which still runs it (work queued behind other work of the same connection goes
+  with the context unrun); on one that is never shut down, such work goes with the `io_context` when it is
+  destroyed, and with it the connection and the runtime. A `stop()` on a shut-down runtime no longer shuts a
+  connection down while another thread may still run it (see Changed).
+- **HTTP client on a shut-down runtime**: a `Client` connected with `connectHttp()` whose request was in flight when
+  its runtime shut down was never freed, and neither was the runtime: the exchange, left in the runtime's stopped I/O
+  context, held the request's operation, which held the client and the runtime. The client's `stop()` now ends such
+  operations and lets go of what they hold, and so does the end of its transport.
 - **Server subscriptions and notifications**: a `notifications/cancelled` from the client reaches the server's
   handler for that method. `Server::stop()` is no longer held back by a subscription whose peer stopped reading
   before it cancels tasks and fails outbound requests. A `subscriptions/listen` opened during or after `stop()` is
@@ -225,6 +261,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   overflowed the stack, so a peer-supplied schema could crash the process; a non-array `enum` threw out of the
   validator. Both now end in a diagnostic, and the validator refuses every schema it cannot evaluate within bounded
   recursion (see Security).
+- **Runtime tests**: on Windows the child-process helper of the runtime tests quotes the program path, strips the
+  Catch2 report variables, flushes before spawning and bounds the wait after `TerminateProcess`. On POSIX systems it
+  no longer reports a child that ends at its limit as killed, and a read interrupted by a signal no longer leaves the
+  wait for the child without a limit.
 
 ### Deprecated
 - `RouterOptions::completionPool`, `RouterOptions::timeoutPool`, and `Router::applySharedPools()` are deprecated no-ops;
@@ -254,23 +294,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `StreamableHttpServerRunner::start()` and `HttpServerRuntime::start()` wait for a `stop()` that is in progress
   before they start again; called from inside the server's own work while a `stop()` is in progress they throw
-  `std::logic_error`, and called on another thread of their runtime once that runtime is shut down they throw
-  `std::runtime_error`.
+  `std::logic_error`, and called on another thread of their runtime, or inside that runtime's `shutdown()`, once that
+  runtime is shut down they throw `std::runtime_error`.
 - `HttpServerRuntime::stop()`, `StreamableHttpServerRunner::stop()` and their destructors return, and release the
-  port, when their runtime has been shut down, also when that happens while they wait; connections in flight are
-  closed without an answer. Before, they waited forever.
+  port, when their runtime has been shut down, also when that happens while they wait. Before, they waited forever.
+  They then shut open connections down, without an answer, only where no other thread can still run them: a runtime
+  with threads stopped from outside them, or a manual runtime stopped from inside its `poll()`. On an adopted
+  runtime, from a thread of the runtime, or outside `poll()`, a connection stays with its context, and a handler
+  still running there may still answer. It is closed at the latest when that context is destroyed: when the last
+  reference to the runtime goes, so for `Runtime::shared()` when the process exits, or when the application destroys
+  the `io_context` of an adopted runtime. A `stop()` or destructor called inside the runtime's `shutdown()` (in code
+  the shutdown runs or in an object it destroys) while another `stop()` is in progress returns at once, because that
+  one waits for the shutdown.
 - `HttpClientRuntime::execute()` of a response that stays open (`streamResponse`) throws `std::runtime_error` when
   its runtime shuts down while the exchange is in flight, instead of waiting forever. A direct `asyncExecute()`
   exchange no longer keeps its runtime alive: when the runtime is destroyed while the exchange runs, its completion
-  is called once with the dropped outcome. Other calls that are in flight when their runtime shuts down are not
-  ended by the shutdown: stop clients, servers and runners before their runtime.
+  is called once with the dropped outcome.
+- `Runtime::shutdown()` ends every outbound request of a `Router`, `Client` or `Server` in flight on that runtime,
+  with or without a timeout, with the error "Runtime shut down before response was received."; a send the router
+  still holds queued is not made. Futures become ready when `shutdown()` returns, also when another thread's
+  `shutdown()` ends the requests, so a shutdown no longer waits forever for a handler blocked on such a future or on
+  a typed call of a `Client`. The shutdown does not run response callbacks (`Router::sendRequest()` with a callback,
+  `Client::sendRequestAsync()`) itself: it queues them, and each runs once on the next thread that stops, waits for
+  or destroys the router or client, or queues another callback on it - the thread inside `shutdown()` only when the
+  shutdown lets go of the last reference to that router or client there, so keep a reference past the shutdown or
+  stop it first. A handler that waits for such a callback still holds a shutdown that joins its thread for as long
+  as it waits. A `Server` that a `StreamableHttpServerRunner` stops for a session it closed is not stopped or
+  destroyed on the thread inside `shutdown()` when the shutdown ends its last request: its stop finishes on the next
+  thread that stops it or waits for its work, at the latest in the runner's `stop()`. Requests refused after a
+  shutdown carry the same message. A `server/discover` probe that the shutdown ended leaves the server's protocol era
+  unresolved instead of falling back to the legacy handshake. An application thread that waits for such a future
+  when the exit handler shuts the shared runtime down resumes while the process exits instead of staying blocked.
+  Other calls that are in flight when their runtime shuts down are not ended by the shutdown: stop clients, servers
+  and runners before their runtime.
 - Request handlers dispatched via `Router::dispatchInbound()` run on `Runtime::handlerExecutor()`, and `Router`
   progress callbacks and asynchronous response callbacks run one at a time, in order, on
   `Runtime::handlerExecutor()` (synchronous `Router::dispatchRequest()` and `Router::dispatchNotification()` method
   handlers continue to run inline on threaded runtimes and when polled on `Runtime::manual()`). Once the handler
   executor has stopped, callbacks still queued run on the next thread that queues one or waits for them:
   inside `Router::stop()`, `Router::stopOutboundRequests()`, `Router::waitForActiveCallbacks()` or the call that
-  produced the callback, such as `Router::dispatchResponse()`.
+  produced the callback, such as `Router::dispatchResponse()`. `Runtime::shutdown()` itself runs none of them: it
+  leaves them queued, and its thread runs them only when it destroys the router's last reference.
 - `Client` request handlers and notification handlers run on `Runtime::handlerExecutor()` of the client's runtime
   (`SessionOptions::runtime`; the shared runtime when unset) instead of the thread the transport reads on: request
   handlers concurrently, notification handlers one at a time, in the order of arrival. A handler may therefore wait
@@ -415,7 +479,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   session id of the earlier run gets `404` instead of the JSON-RPC error "Session not initialized". A legacy handler
   whose future does not become ready is answered `503` after `deferredRequestTimeout` while the runner runs.
 - The `202` of an HTTP notification confirms that the notification was routed: its handler runs afterwards on the
-  handler executor. What a notification handler throws goes to the error reporter instead of turning into a `400`.
+  handler executor. A stateless notification that comes while the stateless server is being created is the
+  exception: it is answered `202` before it is routed, or `400` when 1024 wait already (see Fixed). What a
+  notification handler throws goes to the error reporter instead of turning into a `400`.
 - HTTP server authorization: the token verifier and `requiredScopesResolver` run on the thread that handles the
   request (a handler thread of the runtime), with no lock of the server held, and may call back into the server. A
   parked request is verified again at most once when its verification no longer matches it; if it still does not
