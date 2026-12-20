@@ -2682,6 +2682,15 @@ This class of error can be checked locally: compiling a file with
 `-DBOOST_ASIO_DISABLE_WORKING_EXPRESSION_SFINAE` takes Asio's fallback trait path on any
 compiler; the unfixed file fails there at the same line, and every C++ file this batch changed
 passes.
+Pipeline 33077 (full suite): eleven jobs green; two failed. (1) Linux ThreadSanitizer reported
+one race in `gap_http_runner`, both stacks inside Boost.Asio's `shared_target_executor`
+destructor: Asio orders the delete after the other thread's decrement with an acquire fence,
+which ThreadSanitizer does not model. Suppressed by that destructor's name with the reason in
+`tests/support/sanitizer_default_suppressions.cpp`; 25 runs of the binary in the Linux
+container did not show it. (2) Windows compiled, and failed three new adopted-runtime cases of
+`gap_http_server`: their posted task handed the work over and then stopped the context, and a
+completion port still runs what was queued before the stop packet (a reactor does not). The
+task stops the context first now. Reasoned from the Asio source, not run on Windows.
 
 **Policy.** 82 enforced matches in 54 entries (83 in 55 before): the runner's condition
 variable is gone.
