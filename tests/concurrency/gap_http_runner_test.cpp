@@ -2299,6 +2299,27 @@ public:
 
   [[nodiscard]] auto require(boost::asio::execution::blocking_t::never_t /*unused*/) const noexcept -> GatedExecutor { return *this; }
 
+  // The context_as query and the identity preferences exist for the MSVC/C++17 fallback path:
+  // Asio's deduced traits are off there (asio detail/config.hpp), so the free-dispatch fallback
+  // that resolves these in deduced builds is not detected and the members must exist. They
+  // return what that fallback resolves to: the context, and the unchanged executor.
+  [[nodiscard]] auto query(boost::asio::execution::context_as_t<boost::asio::execution_context &> /*unused*/) const noexcept -> boost::asio::execution_context &
+  {
+    return query(boost::asio::execution::context_t {});
+  }
+
+  [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::blocking_t::possibly_t> /*unused*/) const noexcept -> GatedExecutor { return *this; }
+  [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t> /*unused*/) const noexcept -> GatedExecutor { return *this; }
+  [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::untracked_t> /*unused*/) const noexcept -> GatedExecutor
+  {
+    return *this;
+  }
+  [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t> /*unused*/) const noexcept -> GatedExecutor { return *this; }
+  [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t> /*unused*/) const noexcept -> GatedExecutor
+  {
+    return *this;
+  }
+
   friend auto operator==(const GatedExecutor &left, const GatedExecutor &right) noexcept -> bool { return left.inner_ == right.inner_ && left.gate_ == right.gate_; }
   friend auto operator!=(const GatedExecutor &left, const GatedExecutor &right) noexcept -> bool { return !(left == right); }
 
@@ -2306,6 +2327,103 @@ private:
   Inner inner_;
   std::shared_ptr<SubmissionGate> gate_;
 };
+
+}  // namespace
+
+namespace boost::asio::traits
+{
+
+// Fallback-path specializations for GatedExecutor (Boost.Asio "Proposed Standard Executors",
+// "Traits for Deducing Conformance to the Executor Concept"). Asio turns its expression-SFINAE
+// trait deduction off on MSVC/C++17; there the type needs explicit specializations or
+// any_io_executor's constructor rejects it. The guards keep them out of the deduced builds.
+// Each specialization states exactly what the member it describes does.
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_EXECUTE_MEMBER_TRAIT)
+template<typename Function>
+struct execute_member<GatedExecutor, Function>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef void result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_EXECUTE_MEMBER_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_EQUALITY_COMPARABLE_TRAIT)
+template<>
+struct equality_comparable<GatedExecutor>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_EQUALITY_COMPARABLE_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_QUERY_MEMBER_TRAIT)
+template<>
+struct query_member<GatedExecutor, boost::asio::execution::context_as_t<boost::asio::execution_context &>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef boost::asio::execution_context &result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_QUERY_MEMBER_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_REQUIRE_MEMBER_TRAIT)
+template<>
+struct require_member<GatedExecutor, boost::asio::execution::blocking_t::never_t>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef GatedExecutor result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_REQUIRE_MEMBER_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_PREFER_MEMBER_TRAIT)
+template<>
+struct prefer_member<GatedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::blocking_t::possibly_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef GatedExecutor result_type;
+};
+
+template<>
+struct prefer_member<GatedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef GatedExecutor result_type;
+};
+
+template<>
+struct prefer_member<GatedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::untracked_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef GatedExecutor result_type;
+};
+
+template<>
+struct prefer_member<GatedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef GatedExecutor result_type;
+};
+
+template<>
+struct prefer_member<GatedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef GatedExecutor result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_PREFER_MEMBER_TRAIT)
+
+}  // namespace boost::asio::traits
+
+namespace
+{
 
 /// The handler executor of a runner's runtime, driven by the case: a driver
 /// thread runs its handlers, and the case thread runs one itself while the
