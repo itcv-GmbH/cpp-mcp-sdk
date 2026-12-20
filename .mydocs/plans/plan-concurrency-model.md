@@ -2692,6 +2692,12 @@ container did not show it. (2) Windows compiled, and failed three new adopted-ru
 completion port still runs what was queued before the stop packet (a reactor does not). The
 task stops the context first now. Reasoned from the Asio source, not run on Windows.
 
+**Record of this batch: pipeline 33083 on `f5e78788`.** 15 of 15 jobs green, every lane on its
+full suite, evidence gate green (the L7 policy record included; L8 and L9 reported as not run in
+the pipeline), 49 minutes wall. The product code of this commit is that of `435f8c02`, on which
+the L8 and L9 records above were taken. This commit is the candidate for gate M5; the
+declaration and the merge to `main` are the owner's.
+
 **Policy.** 82 enforced matches in 54 entries (83 in 55 before): the runner's condition
 variable is gone.
 
