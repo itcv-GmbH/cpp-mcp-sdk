@@ -191,10 +191,13 @@ auto makeDiscoverResult() -> JsonValue
   return result;
 }
 
-/// A stateless client on a runtime of its own, not started, and its peer.
+/// A stateless client on a runtime of its own, not started, and its peer. The runtime is shut
+/// down on the case's thread when the rig goes (see cm_support::ShutDownOnExit).
 struct StatelessRig
 {
   std::shared_ptr<mcp::runtime::Runtime> runtime;
+  /// After `runtime`, before the client: shuts the runtime down once the client is gone.
+  cm_support::ShutDownOnExit<mcp::runtime::Runtime> shutDownOnExit {runtime};
   std::shared_ptr<ScriptedPeer> peer = std::make_shared<ScriptedPeer>();
   std::shared_ptr<Client> client;
 
@@ -2158,20 +2161,18 @@ TEST_CASE("client: a request that waited for the discover probe ends when the ru
   }
 
   // Nothing runs what is posted to the runtime any more: the request ends instead of waiting
-  // for stop().
+  // for stop(), with the error of the shutdown.
   if (pending.wait_for(kBound) != std::future_status::ready)
   {
     client->stop();
     FAIL("the request that waited for the probe was still pending 10 s after the probe was answered");
   }
-  try
-  {
-    CHECK(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(pending.get()));
-  }
-  catch (const std::exception &)  // NOLINT(bugprone-empty-catch)
-  {
-    // A future that ends with an exception has ended too.
-  }
+  const Response ended = pending.get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(ended));
+  CHECK(std::get<mcp::jsonrpc::ErrorResponse>(ended).error.message == "Runtime shut down before response was received.");
+  // The shutdown that ended the probe says nothing about the peer: the client did not fall back
+  // to the legacy handshake.
+  CHECK(client->activeProtocolMode() == ClientProtocolMode::kStateless);
   client->stop();
 }
 
@@ -2308,14 +2309,19 @@ TEST_CASE("client: a request handed to handleRequest() on a stopped client is an
 namespace
 {
 
-/// A started stateless client with the session options of the case, and its peer.
+/// A started stateless client with the session options of the case, and its peer. The runtime
+/// the options name is shut down on the case's thread when the rig goes (see
+/// cm_support::ShutDownOnExit).
 struct OptionsRig
 {
+  /// Before the client: shuts the runtime down once the client is gone.
+  cm_support::ShutDownOnExit<mcp::runtime::Runtime> shutDownOnExit;
   std::shared_ptr<ScriptedPeer> peer = std::make_shared<ScriptedPeer>();
   std::shared_ptr<Client> client;
 
   explicit OptionsRig(mcp::lifecycle::session::SessionOptions options)
-    : client(Client::create(std::move(options)))
+    : shutDownOnExit(options.runtime)
+    , client(Client::create(std::move(options)))
   {
     client->setProtocolMode(ClientProtocolMode::kStateless);
     peer->bind(client);

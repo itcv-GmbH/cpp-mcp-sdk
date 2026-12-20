@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1025,4 +1026,74 @@ TEST_CASE("StdioServerRunner answers overflowed pending subscription with an err
   }
   REQUIRE(sawAck);
   REQUIRE(sawErrorResponse);
+}
+
+TEST_CASE("StdioServerRunner: stop() of a moved-from runner does nothing and the moved-to runner serves", "[server][stdio_runner]")
+{
+  mcp::server::StdioServerRunner original(createMinimalServer);
+  mcp::server::StdioServerRunner moved(std::move(original));
+
+  original.stop();
+
+  std::istringstream input(makeInitializeRequestJson() + '\n');
+  std::ostringstream output;
+  std::ostringstream errors;
+  moved.run(input, output, errors);
+
+  const std::string outputText = output.str();
+  REQUIRE_FALSE(outputText.empty());
+  const auto message = mcp::jsonrpc::parseMessage(outputText);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(message));
+  CHECK(std::get<mcp::jsonrpc::SuccessResponse>(message).id == mcp::jsonrpc::RequestId {std::int64_t {1}});
+}
+
+TEST_CASE("StdioServerRunner: move assignment to itself leaves the runner serving", "[server][stdio_runner]")
+{
+  mcp::server::StdioServerRunner runner(createMinimalServer);
+  mcp::server::StdioServerRunner &sameRunner = runner;
+  runner = std::move(sameRunner);
+
+  std::istringstream input(makeInitializeRequestJson() + '\n');
+  std::ostringstream output;
+  std::ostringstream errors;
+  runner.run(input, output, errors);
+
+  const std::string outputText = output.str();
+  REQUIRE_FALSE(outputText.empty());
+  const auto message = mcp::jsonrpc::parseMessage(outputText);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(message));
+  CHECK(std::get<mcp::jsonrpc::SuccessResponse>(message).id == mcp::jsonrpc::RequestId {std::int64_t {1}});
+}
+
+TEST_CASE("StdioServerRunner: run() of a moved-from runner throws std::logic_error and reads nothing", "[server][stdio_runner]")
+{
+  std::atomic<int> serversBuilt {0};
+  mcp::server::StdioServerRunner original(
+    [&serversBuilt]() -> std::shared_ptr<mcp::server::Server>
+    {
+      ++serversBuilt;
+      return createMinimalServer();
+    });
+  const mcp::server::StdioServerRunner moved(std::move(original));
+
+  std::istringstream input(makeInitializeRequestJson() + '\n');
+  std::ostringstream output;
+  std::ostringstream errors;
+  CHECK_THROWS_AS(original.run(input, output, errors), std::logic_error);
+  CHECK_THROWS_AS(original.run(), std::logic_error);
+
+  CHECK(serversBuilt.load() == 0);
+  CHECK(output.str().empty());
+  CHECK(input.tellg() == std::streampos {0});
+}
+
+TEST_CASE("StdioServerRunner: options() of a moved-from runner throws std::logic_error", "[server][stdio_runner]")
+{
+  mcp::server::StdioServerRunnerOptions options;
+  options.transportOptions.allowStderrLogs = false;
+  mcp::server::StdioServerRunner original(createMinimalServer, options);
+  const mcp::server::StdioServerRunner moved(std::move(original));
+
+  CHECK_THROWS_AS(original.options(), std::logic_error);
+  CHECK_FALSE(moved.options().transportOptions.allowStderrLogs);
 }

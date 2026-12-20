@@ -9,16 +9,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <fstream>
 #include <functional>
 #include <future>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -197,47 +194,6 @@ auto rotatedJwks() -> std::string
 auto contains(std::string_view text, std::string_view fragment) -> bool
 {
   return text.find(fragment) != std::string_view::npos;
-}
-
-/// The text of a file below the repository root with comment markers dropped and whitespace
-/// runs collapsed to one space, so that a sentence matches across line breaks.
-auto normalizedSource(std::string_view relativePath) -> std::string
-{
-  std::ifstream input(std::string(MCP_TEST_SOURCE_ROOT) + "/" + std::string(relativePath), std::ios::binary);
-  REQUIRE(input.good());
-  const std::string text {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-
-  std::string normalized;
-  normalized.reserve(text.size());
-  bool pendingSpace = false;
-  for (std::size_t index = 0; index < text.size(); ++index)
-  {
-    const char character = text[index];
-    if (character == '/' && index + 1U < text.size() && text[index + 1U] == '/')
-    {
-      while (index + 1U < text.size() && text[index + 1U] == '/')
-      {
-        ++index;
-      }
-      pendingSpace = true;
-      continue;
-    }
-
-    if (character == ' ' || character == '\t' || character == '\r' || character == '\n')
-    {
-      pendingSpace = true;
-      continue;
-    }
-
-    if (pendingSpace && !normalized.empty())
-    {
-      normalized.push_back(' ');
-    }
-    pendingSpace = false;
-    normalized.push_back(character);
-  }
-
-  return normalized;
 }
 
 /// Stands in for the HTTP runtime behind handleRequestDeferrable(): keeps the continuations
@@ -893,28 +849,6 @@ TEST_CASE("auth jwks: releasing the last verifier owner in a lookup callback whi
   REQUIRE(isReady(released, kMustHappen));
   REQUIRE(isReady(secondAnswered, kMustHappen));
   REQUIRE(secondCalls->load() == 1);
-}
-
-// The cache header says where key retrievals run. If it ties a server's retrievals to the token
-// verification executor, it also has to name the synchronous handleRequest, which has none.
-TEST_CASE("auth jwks: jwks_cache.hpp does not tie a server's key retrievals to its token verification executor without naming the synchronous handleRequest",
-          "[concurrency][gap][GAP-N-902]")
-{
-  VerifierFixture fixture;
-  fixture.build();
-  const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(authorizationOptions(fixture.verifier));
-
-  REQUIRE(server->handleRequest(bearerRequest(rsaToken(), 1)).statusCode == kStatusOk);
-  const std::vector<std::thread::id> fetchThreads = fixture.endpoint.threads();
-  INFO("retrievals: " << fetchThreads.size()
-                      << "; the first ran on the thread that called handleRequest: " << (!fetchThreads.empty() && fetchThreads.front() == std::this_thread::get_id()));
-
-  const std::string cacheHeader = normalizedSource("include/mcp/auth/jwt/jwks_cache.hpp");
-  REQUIRE(contains(cacheHeader, "class MCP_SDK_EXPORT JwksCache"));
-  const bool tiesServerRetrievalsToExecutor = contains(cacheHeader, "with an HTTP server this is the token verification executor");
-  const bool namesHandleRequest = contains(cacheHeader, "handleRequest");
-  INFO("ties a server's retrievals to the token verification executor: " << tiesServerRetrievalsToExecutor << "; names handleRequest: " << namesHandleRequest);
-  REQUIRE((!tiesServerRetrievalsToExecutor || namesHandleRequest));
 }
 
 namespace

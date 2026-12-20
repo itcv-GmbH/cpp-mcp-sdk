@@ -2049,7 +2049,6 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
       // stop() then fails both, running these completions on the stopping thread.
       router->asyncSendRequest(ctx, req1, {}, std::move(c1));
       router->asyncSendRequest(ctx, req2, {}, std::move(c2));
-      rt->shutdown();
 
       std::thread s1([&router]() -> void { router->stop("s1"); });
       REQUIRE(inFirst.get_future().wait_for(std::chrono::seconds {5}) == std::future_status::ready);

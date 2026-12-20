@@ -144,6 +144,9 @@ set_tests_properties(
         TIMEOUT 1800
 )
 
+# The Streamable HTTP runner: which thread runs what, and what a session costs (registry package CM).
+mcp_add_cm_test(mcp_sdk_test_http_server_model concurrency/http_server_model_test.cpp)
+
 # Package STD: stdio transports (plan section 8.11; registry package CM).
 mcp_add_cm_test(mcp_sdk_test_stdio_model concurrency/stdio_model_test.cpp)
 

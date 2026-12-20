@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <boost/asio/post.hpp>
+#include <boost/asio/strand.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/client/client.hpp>
 #include <mcp/client/client_protocol_mode.hpp>
@@ -1095,4 +1096,365 @@ TEST_CASE("client: a request handed from the discover probe's send to another th
   // ... and the request went out once.
   CHECK(peer->requestCount("tools/list") == 1U);
   client->stop();
+}
+
+// ---------------------------------------------------------------------------
+// Requests in flight when the client's runtime shuts down
+// Model (6.1, P.4 item 1): the shutdown ends every request in flight with an
+// error that names it; a future is ready when shutdown() returns, a callback
+// runs later on a thread of the application, and stop() afterwards returns.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+constexpr std::string_view kRuntimeShutdownMessage = "Runtime shut down before response was received.";
+/// How long the handler below waits for its reply: longer than kMustHappen, so a shutdown that
+/// waits for the handler instead of ending its request misses that bound.
+constexpr auto kHandlerWaitsForReply = std::chrono::seconds(10);
+
+auto clientTestRuntime() -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = 1;
+  options.handlerThreads = 1;
+  options.blockingThreads = 1;
+  return mcp::runtime::Runtime::create(options);
+}
+
+auto sessionOn(const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> mcp::lifecycle::session::SessionOptions
+{
+  mcp::lifecycle::session::SessionOptions options;
+  options.runtime = runtime;
+  return options;
+}
+
+auto errorMessageOf(const mcp::jsonrpc::Response &response) -> std::string
+{
+  const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&response);
+  return error != nullptr ? error->error.message : std::string();
+}
+
+/// Stops @p client, or ends the process when stop() does not return in time.
+auto stopOrAbandon(const std::shared_ptr<mcp::client::Client> &client, std::string_view what) -> void
+{
+  if (!cm_support::completesWithin(kMustHappen, [client]() -> void { client->stop(); }))
+  {
+    cm_support::failAndAbandon(what);
+  }
+}
+
+/// An in-process peer whose sends wait on a strand of the client's runtime: asyncSend() queues
+/// each write there and completes when it has run. It answers server/discover at once and
+/// nothing else. occupy() holds the strand, so that what is sent afterwards stays queued.
+class StrandQueuedPeer final : public mcp::transport::Transport
+{
+public:
+  explicit StrandQueuedPeer(const std::shared_ptr<mcp::runtime::Runtime> &runtime)
+    : strand_(boost::asio::make_strand(runtime->ioExecutor()))
+  {
+  }
+
+  ~StrandQueuedPeer() override { release(); }
+
+  StrandQueuedPeer(const StrandQueuedPeer &) = delete;
+  StrandQueuedPeer(StrandQueuedPeer &&) = delete;
+  auto operator=(const StrandQueuedPeer &) -> StrandQueuedPeer & = delete;
+  auto operator=(StrandQueuedPeer &&) -> StrandQueuedPeer & = delete;
+
+  auto bind(mcp::client::Client *client) -> void { client_.store(client); }
+
+  /// Holds the strand until release(); true once a thread of the runtime holds it.
+  [[nodiscard]] auto occupy() -> bool
+  {
+    const auto entered = std::make_shared<std::promise<void>>();
+    std::future<void> running = entered->get_future();
+    boost::asio::post(strand_,
+                      [entered, released = released_]() -> void
+                      {
+                        entered->set_value();
+                        static_cast<void>(released.wait_for(kMustHappen));
+                      });
+    return running.wait_for(kMustHappen) == std::future_status::ready;
+  }
+
+  auto release() -> void
+  {
+    std::call_once(releaseOnce_, [this]() -> void { release_.set_value(); });
+  }
+
+  [[nodiscard]] auto queuedRequests(std::string_view method) const -> std::size_t
+  {
+    const std::scoped_lock lock(mutex_);
+    std::size_t count = 0;
+    for (const std::string &queued : queuedMethods_)
+    {
+      if (queued == method)
+      {
+        ++count;
+      }
+    }
+    return count;
+  }
+
+  auto attach(std::weak_ptr<mcp::lifecycle::Session> /*session*/) -> void override {}
+
+  auto start() -> void override { running_.store(true); }
+
+  auto stop() -> void override { running_.store(false); }
+
+  auto isRunning() const noexcept -> bool override { return running_.load(); }
+
+  auto send(mcp::jsonrpc::Message message) -> void override
+  {
+    asyncSend(std::move(message), ::mcp::detail::Completion<void>([](const auto &) -> void {}));
+  }
+
+  auto asyncSend(mcp::jsonrpc::Message message, ::mcp::detail::Completion<void> completion) -> void override
+  {
+    const auto *request = std::get_if<mcp::jsonrpc::Request>(&message);
+    if (request != nullptr && request->method == "server/discover")
+    {
+      mcp::jsonrpc::SuccessResponse discovered;
+      discovered.id = request->id;
+      discovered.result = makeDiscoverResult();
+      if (mcp::client::Client *const client = client_.load(); client != nullptr)
+      {
+        client->handleMessage(mcp::jsonrpc::RequestContext {}, mcp::jsonrpc::Message {std::move(discovered)});
+      }
+      completion.complete();
+      return;
+    }
+    if (request != nullptr)
+    {
+      const std::scoped_lock lock(mutex_);
+      queuedMethods_.push_back(request->method);
+    }
+    boost::asio::post(strand_, [written = std::make_shared<::mcp::detail::Completion<void>>(std::move(completion))]() -> void { written->complete(); });
+  }
+
+private:
+  boost::asio::strand<boost::asio::any_io_executor> strand_;
+  std::atomic<mcp::client::Client *> client_ {nullptr};
+  std::atomic<bool> running_ {false};
+  std::promise<void> release_;
+  std::shared_future<void> released_ = release_.get_future().share();
+  std::once_flag releaseOnce_;
+  mutable std::mutex mutex_;
+  std::vector<std::string> queuedMethods_;
+};
+
+/// What a response callback saw.
+struct CallbackRecord
+{
+  std::mutex mutex;
+  int calls = 0;
+  std::thread::id thread;
+  std::string message;
+};
+
+}  // namespace
+
+TEST_CASE("client: a request in flight when the client's runtime shuts down ends with the shutdown error and stop() afterwards returns", "[concurrency][gap]")
+{
+  enum class Call : std::uint8_t
+  {
+    kFuture,
+    kCallback,
+    kTypedCall,
+  };
+  Call call = Call::kFuture;
+  mcp::lifecycle::session::RequestOptions requestOptions;
+  SECTION("sendRequest(), no timeout") {}
+  SECTION("sendRequest(), a timeout that has not expired")
+  {
+    requestOptions.timeout = std::chrono::hours(1);
+  }
+  SECTION("sendRequestAsync(): the callback runs in stop(), not on the thread that shut the runtime down")
+  {
+    call = Call::kCallback;
+  }
+  SECTION("a typed call that blocks another thread")
+  {
+    call = Call::kTypedCall;
+  }
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = clientTestRuntime();
+  SharedRig rig = startSharedClient(sessionOn(runtime));
+  const std::shared_ptr<mcp::client::Client> client = rig.client;
+
+  std::future<mcp::jsonrpc::Response> reply;
+  const auto record = std::make_shared<CallbackRecord>();
+  const auto outcome = std::make_shared<CallOutcome>();
+  std::thread caller;
+  switch (call)
+  {
+    case Call::kFuture:
+      reply = client->sendRequest("test/silent", JsonValue::object(), requestOptions);
+      REQUIRE(rig.peer->waitForRequests("test/silent", 1U));
+      break;
+    case Call::kCallback:
+      client->sendRequestAsync(
+        "test/silent",
+        JsonValue::object(),
+        [record](const mcp::jsonrpc::Response &response) -> void
+        {
+          const std::scoped_lock lock(record->mutex);
+          ++record->calls;
+          record->thread = std::this_thread::get_id();
+          record->message = errorMessageOf(response);
+        },
+        requestOptions);
+      REQUIRE(rig.peer->waitForRequests("test/silent", 1U));
+      break;
+    case Call::kTypedCall:
+      caller = std::thread(
+        [client, outcome]() -> void
+        {
+          try
+          {
+            static_cast<void>(client->listTools());
+          }
+          catch (const std::exception &error)
+          {
+            const std::scoped_lock lock(outcome->mutex);
+            outcome->threw = true;
+            outcome->failure = error.what();
+          }
+          outcome->finished.set_value();
+        });
+      REQUIRE(rig.peer->waitForRequests("tools/list", 1U));
+      break;
+  }
+
+  // The thread stays alive until the case ends: a thread that ran the callback carries its id only
+  // if it is that thread (see cm_support::ParkedThread).
+  const cm_support::ParkedThread shutdown([&runtime]() -> void { runtime->shutdown(); });
+  shutdown.awaitReturned();
+
+  switch (call)
+  {
+    case Call::kFuture:
+    {
+      REQUIRE(reply.wait_for(std::chrono::milliseconds {0}) == std::future_status::ready);
+      CHECK(errorMessageOf(reply.get()) == kRuntimeShutdownMessage);
+      stopOrAbandon(client, "Client::stop() did not return after the client's runtime shut down");
+      break;
+    }
+    case Call::kCallback:
+    {
+      {
+        const std::scoped_lock lock(record->mutex);
+        CHECK(record->calls == 0);
+      }
+      stopOrAbandon(client, "Client::stop() did not return after the client's runtime shut down");
+      const std::scoped_lock lock(record->mutex);
+      CHECK(record->calls == 1);
+      CHECK(record->message == kRuntimeShutdownMessage);
+      CHECK(record->thread != shutdown.id());
+      break;
+    }
+    case Call::kTypedCall:
+    {
+      const bool ended = outcome->finishedFuture.wait_for(kMustHappen) == std::future_status::ready;
+      // A call the shutdown left blocked is ended by stop().
+      stopOrAbandon(client, "Client::stop() did not return after the client's runtime shut down");
+      caller.join();
+      REQUIRE(ended);
+      const std::scoped_lock lock(outcome->mutex);
+      CHECK(outcome->threw);
+      CHECK(outcome->failure.find(kRuntimeShutdownMessage) != std::string::npos);
+      break;
+    }
+  }
+}
+
+// A request handler of the client waits for the reply to a request it sent, and the peer never
+// answers. The runtime's shutdown joins the handler thread: it returns because it ends that
+// request first; the client's stop() afterwards returns too.
+TEST_CASE("client: a request handler that waits for the reply to its own request when the runtime shuts down returns and stop() afterwards returns", "[concurrency][gap]")
+{
+  struct HandlerProbe
+  {
+    std::promise<void> waiting;
+    std::once_flag waitingOnce;
+    std::mutex mutex;
+    bool replyEnded = false;
+    std::string replyError;
+  };
+  const auto probe = std::make_shared<HandlerProbe>();
+  std::future<void> handlerWaiting = probe->waiting.get_future();
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = clientTestRuntime();
+  SharedRig rig = startSharedClient(sessionOn(runtime));
+  const std::weak_ptr<mcp::client::Client> weakClient = rig.client;
+  rig.client->registerRequestHandler("test/ask",
+                                     [weakClient, probe](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> std::future<mcp::jsonrpc::Response>
+                                     {
+                                       if (const std::shared_ptr<mcp::client::Client> owner = weakClient.lock())
+                                       {
+                                         std::future<mcp::jsonrpc::Response> reply = owner->sendRequest("test/silent", JsonValue::object());
+                                         std::call_once(probe->waitingOnce, [&probe]() -> void { probe->waiting.set_value(); });
+                                         if (reply.wait_for(kHandlerWaitsForReply) == std::future_status::ready)
+                                         {
+                                           const mcp::jsonrpc::Response replied = reply.get();
+                                           const std::scoped_lock lock(probe->mutex);
+                                           probe->replyEnded = true;
+                                           probe->replyError = errorMessageOf(replied);
+                                         }
+                                       }
+                                       std::promise<mcp::jsonrpc::Response> answer;
+                                       answer.set_value(makeSuccess(request.id, JsonValue::object()));
+                                       return answer.get_future();
+                                     });
+
+  mcp::jsonrpc::Request ask;
+  ask.id = std::string("ask-1");
+  ask.method = "test/ask";
+  rig.peer->deliver(mcp::jsonrpc::Message {ask});
+  REQUIRE(handlerWaiting.wait_for(kMustHappen) == std::future_status::ready);
+
+  const auto shutdownReturned = std::make_shared<std::promise<void>>();
+  std::future<void> returned = shutdownReturned->get_future();
+  std::thread shutdown(
+    [runtime, shutdownReturned]() -> void
+    {
+      runtime->shutdown();
+      shutdownReturned->set_value();
+    });
+  const bool returnedInTime = returned.wait_for(kMustHappen) == std::future_status::ready;
+  shutdown.join();
+
+  CHECK(returnedInTime);
+  stopOrAbandon(rig.client, "Client::stop() did not return after the runtime shut down under a running request handler");
+  const std::scoped_lock lock(probe->mutex);
+  CHECK(probe->replyEnded);
+  CHECK(probe->replyError == kRuntimeShutdownMessage);
+}
+
+TEST_CASE("client: a request whose send waits on the transport's strand when the client's runtime shuts down ends with the shutdown error", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = clientTestRuntime();
+  const auto peer = std::make_shared<StrandQueuedPeer>(runtime);
+  const std::shared_ptr<mcp::client::Client> client = mcp::client::Client::create(sessionOn(runtime));
+  peer->bind(client.get());
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  client->attachTransport(peer);
+  client->start();
+  REQUIRE(client->activeProtocolMode() == mcp::client::ClientProtocolMode::kStateless);
+  REQUIRE(peer->occupy());
+
+  std::future<mcp::jsonrpc::Response> reply = client->sendRequest("test/queued", JsonValue::object());
+  REQUIRE(peer->queuedRequests("test/queued") == 1U);
+  REQUIRE(reply.wait_for(std::chrono::milliseconds {0}) == std::future_status::timeout);
+
+  // The shutdown joins the thread that holds the strand: the request must end while it still waits.
+  std::thread shutdown([&runtime]() -> void { runtime->shutdown(); });
+  const bool ended = reply.wait_for(kMustHappen) == std::future_status::ready;
+  peer->release();
+  shutdown.join();
+
+  REQUIRE(ended);
+  CHECK(errorMessageOf(reply.get()) == kRuntimeShutdownMessage);
+  stopOrAbandon(client, "Client::stop() did not return after the client's runtime shut down with a send queued");
 }

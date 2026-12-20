@@ -14,15 +14,20 @@ namespace mcp::auth
 
 struct OAuthServerAuthorizationOptions
 {
-  /// Verifies the bearer token of every request. How long a verification may take without
-  /// holding one of the HTTP server's I/O workers depends on the verifier:
+  /// Verifies the bearer token of every request. The verification starts on the thread that
+  /// handles the request: a thread of the HTTP server runtime's handler executor, or the
+  /// caller of StreamableHttpServer::handleRequest(). How long it may take without holding that
+  /// thread depends on the verifier:
   ///
   /// - With `tokenVerificationExecutor` set, verifyToken() runs on that executor and the
   ///   request is parked until the task has run.
   /// - Otherwise an OAuthAsyncTokenVerifier (the built-in jwt::AccessTokenVerifier is one)
   ///   answers at once when it can and through a callback when it has to wait; the request
   ///   is parked meanwhile.
-  /// - Any other verifier runs on the I/O worker, which should then return quickly.
+  /// - Any other verifier runs on the thread that handles the request, which waits for it.
+  ///
+  /// The verifier and `requiredScopesResolver` run with no lock of the server held and may
+  /// call back into it.
   ///
   /// A parked request whose verification no longer matches it when it resumes (its session or
   /// the required scopes changed meanwhile) is verified again the same way, at most once, when the
@@ -41,7 +46,7 @@ struct OAuthServerAuthorizationOptions
 
   /// Optional executor for bearer-token verification (for example a thread pool's post).
   /// When set, tokenVerifier->verifyToken() runs on this executor for every request, also
-  /// for an OAuthAsyncTokenVerifier, and no I/O worker waits for it. With the built-in
+  /// for an OAuthAsyncTokenVerifier, and no thread of the server waits for it. With the built-in
   /// jwt::AccessTokenVerifier and a JwksCache without a refresh executor, a key retrieval the
   /// token needs runs on the executor's thread unless it has started elsewhere already. The
   /// cache's `fetchTimeout` then bounds the task, unless a custom `httpFetcher` ignores its

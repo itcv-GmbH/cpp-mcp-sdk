@@ -1,28 +1,74 @@
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #if defined(_WIN32)
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <cstdio>
+#  include <cwchar>
+
+#  include <windows.h>
+
 #  include <process.h>
 #else
+#  include <poll.h>
+#  include <signal.h>
+#  include <spawn.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
 #endif
 
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/prefer.hpp>
+#include <boost/asio/read_until.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
+#include <boost/asio/streambuf.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+#include <mcp/client/client.hpp>
 #include <mcp/detail/completion.hpp>
+#include <mcp/jsonrpc/error_response.hpp>
+#include <mcp/jsonrpc/message.hpp>
+#include <mcp/jsonrpc/request.hpp>
+#include <mcp/jsonrpc/request_context.hpp>
+#include <mcp/jsonrpc/response.hpp>
+#include <mcp/jsonrpc/router.hpp>
 #include <mcp/runtime/runtime.hpp>
+#include <mcp/runtime/runtime_options.hpp>
+#include <mcp/server/server.hpp>
+#include <mcp/server/streamable_http_runner.hpp>
+#include <mcp/server/streamable_http_server_runner_options.hpp>
+#include <mcp/transport/http/http_client_options.hpp>
+#include <mcp/transport/http/http_client_runtime.hpp>
+#include <mcp/transport/http/http_server_options.hpp>
+#include <mcp/transport/http/http_server_runtime.hpp>
+#include <mcp/transport/http/server_request.hpp>
+#include <mcp/transport/http/server_response.hpp>
 
 #if !defined(_WIN32)
 extern char **environ;  // POSIX global; Darwin's <unistd.h> leaves it undeclared in C++ mode
@@ -60,44 +106,391 @@ auto childEnvWithoutReportKeys() -> std::vector<char *>
   envp.push_back(nullptr);
   return envp;
 }
+#else
+/// The environment of this process without the keys of childEnvWithoutReportKeys, for _wspawnve. The
+/// wide block is read because GetEnvironmentStringsA is declared only when UNICODE is not defined.
+auto childEnvironmentWithoutReportKeys() -> std::vector<std::wstring>
+{
+  static const wchar_t *const drop[] = {L"BAZEL_TEST", L"XML_OUTPUT_FILE"};
+  wchar_t *const block = ::GetEnvironmentStringsW();
+  REQUIRE(block != nullptr);
+  std::vector<std::wstring> entries;
+  // The block is a sequence of NAME=VALUE strings, each ended by a null, and an empty string after the last.
+  for (const wchar_t *entry = block; *entry != L'\0'; entry += std::wcslen(entry) + 1)
+  {
+    const std::wstring_view name {entry};
+    bool dropped = false;
+    for (const wchar_t *key : drop)
+    {
+      const std::size_t keyLength = std::wcslen(key);
+      // Environment variable names are case-insensitive on Windows.
+      if (name.size() > keyLength && name[keyLength] == L'=' && ::_wcsnicmp(entry, key, keyLength) == 0)
+      {
+        dropped = true;
+        break;
+      }
+    }
+    if (!dropped)
+    {
+      entries.emplace_back(name);
+    }
+  }
+  static_cast<void>(::FreeEnvironmentStringsW(block));
+  return entries;
+}
+
+/// The exit code TerminateProcess gives a child that ran past its limit.
+constexpr UINT kKilledChildExitCode = 1;
+/// How long a child may take to end once TerminateProcess has started its termination.
+constexpr DWORD kKilledChildEndsMilliseconds = 30000;
 #endif
 
-auto runChildTestCase(const char *tagSelector) -> int
+/// How long a child process may run before it is killed.
+constexpr std::chrono::seconds kChildLimit {120};
+
+struct ChildOutcome
 {
+  /// False when the child was killed at its limit.
+  bool finished = false;
+  /// The child's exit status, or 128 plus the number of the signal that ended it.
+  int code = -1;
+  /// What the child wrote to its standard output and error; not captured on Windows.
+  std::string output;
+};
+
+/// Runs this executable again with only the test cases that @p tagSelector selects. The child is
+/// killed once @p limit has passed.
+auto runChild(const char *tagSelector, std::chrono::seconds limit = kChildLimit) -> ChildOutcome
+{
+  ChildOutcome outcome;
 #if defined(_WIN32)
-  const char *const args[] = {MCP_TEST_RUNTIME_SELF_PATH, tagSelector, nullptr};
-  const intptr_t rc = ::_spawnv(_P_WAIT, MCP_TEST_RUNTIME_SELF_PATH, args);
-  return static_cast<int>(rc);
+  // _wspawnve with _P_NOWAIT returns the child's process handle, owned by this process until _cwait
+  // closes it; the e variant gives the child the environment above instead of this process's
+  // (https://learn.microsoft.com/cpp/c-runtime-library/spawn-wspawn-functions). The _spawn functions
+  // join the arguments with spaces and do not quote them, so a path with a space would reach the child
+  // as several arguments: the path is quoted (a Windows path holds no quote); a tag selector holds no
+  // space. The same page requires every stream to be flushed before the call.
+  const std::wstring program = L"" MCP_TEST_RUNTIME_SELF_PATH;
+  const std::wstring quotedProgram = L"\"" + program + L"\"";
+  const std::string_view selector {tagSelector};
+  const std::wstring wideSelector(selector.begin(), selector.end());
+  const wchar_t *const args[] = {quotedProgram.c_str(), wideSelector.c_str(), nullptr};
+  const std::vector<std::wstring> environment = childEnvironmentWithoutReportKeys();
+  std::vector<const wchar_t *> envp;
+  envp.reserve(environment.size() + 1);
+  for (const std::wstring &entry : environment)
+  {
+    envp.push_back(entry.c_str());
+  }
+  envp.push_back(nullptr);
+  static_cast<void>(std::fflush(nullptr));
+  const intptr_t process = ::_wspawnve(_P_NOWAIT, program.c_str(), args, envp.data());
+  REQUIRE(process != -1);
+  const auto handle = reinterpret_cast<HANDLE>(process);
+  // WAIT_TIMEOUT and WAIT_FAILED both end the child below
+  // (https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject).
+  const auto limitMilliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(limit).count();
+  outcome.finished = ::WaitForSingleObject(handle, static_cast<DWORD>(limitMilliseconds)) == WAIT_OBJECT_0;
+  if (!outcome.finished)
+  {
+    // TerminateProcess only starts the termination, and a process with pending I/O ends once that I/O
+    // is completed or cancelled; it has ended when its handle is signalled
+    // (https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess).
+    // It fails with ERROR_ACCESS_DENIED for a child that ended after the wait above: then the wait
+    // below returns at once.
+    static_cast<void>(::TerminateProcess(handle, kKilledChildExitCode));
+    if (::WaitForSingleObject(handle, kKilledChildEndsMilliseconds) != WAIT_OBJECT_0)
+    {
+      static_cast<void>(::CloseHandle(handle));
+      FAIL("the child did not end within " << kKilledChildEndsMilliseconds << " ms of TerminateProcess");
+    }
+  }
+  // The child has ended: _cwait returns at once with its exit code (the value GetExitCodeProcess reports,
+  // 3 after abort) and closes the handle (https://learn.microsoft.com/cpp/c-runtime-library/reference/cwait).
+  int status = -1;
+  const intptr_t waited = ::_cwait(&status, process, _WAIT_CHILD);
+  if (outcome.finished)
+  {
+    REQUIRE(waited == process);
+    outcome.code = status;
+  }
+  return outcome;
 #else
-  const pid_t pid = ::fork();
-  if (pid < 0)
+  std::array<int, 2> pipeEnds {-1, -1};
+  REQUIRE(::pipe(pipeEnds.data()) == 0);
+  posix_spawn_file_actions_t actions;
+  REQUIRE(posix_spawn_file_actions_init(&actions) == 0);
+  static_cast<void>(posix_spawn_file_actions_adddup2(&actions, pipeEnds[1], STDOUT_FILENO));
+  static_cast<void>(posix_spawn_file_actions_adddup2(&actions, pipeEnds[1], STDERR_FILENO));
+  static_cast<void>(posix_spawn_file_actions_addclose(&actions, pipeEnds[0]));
+  static_cast<void>(posix_spawn_file_actions_addclose(&actions, pipeEnds[1]));
+
+  std::string program = MCP_TEST_RUNTIME_SELF_PATH;
+  std::string argument = tagSelector;
+  std::array<char *, 3> argv {program.data(), argument.data(), nullptr};
+  auto envp = childEnvWithoutReportKeys();
+  pid_t pid = -1;
+  const int spawned = ::posix_spawn(&pid, program.c_str(), &actions, nullptr, argv.data(), envp.data());
+  static_cast<void>(posix_spawn_file_actions_destroy(&actions));
+  static_cast<void>(::close(pipeEnds[1]));
+  if (spawned != 0)
   {
-    return -1;
+    static_cast<void>(::close(pipeEnds[0]));
   }
-  if (pid == 0)
+  REQUIRE(spawned == 0);
+
+  const auto deadline = std::chrono::steady_clock::now() + limit;
+  std::array<char, 4096> buffer {};
+  while (std::chrono::steady_clock::now() < deadline)
   {
-    char *const argv[] = {
-      const_cast<char *>(MCP_TEST_RUNTIME_SELF_PATH),
-      const_cast<char *>(tagSelector),
-      nullptr,
-    };
-    auto envp = childEnvWithoutReportKeys();
-    ::execve(MCP_TEST_RUNTIME_SELF_PATH, argv, envp.data());
-    _exit(127);
+    pollfd readable {pipeEnds[0], POLLIN, 0};
+    if (::poll(&readable, 1, 100) <= 0)
+    {
+      continue;
+    }
+    const ssize_t count = ::read(pipeEnds[0], buffer.data(), buffer.size());
+    if (count < 0 && errno == EINTR)
+    {
+      // A signal interrupted the read; the pipe is still open.
+      continue;
+    }
+    if (count <= 0)
+    {
+      break;
+    }
+    outcome.output.append(buffer.data(), static_cast<std::size_t>(count));
   }
+  static_cast<void>(::close(pipeEnds[0]));
 
   int status = 0;
-  if (::waitpid(pid, &status, 0) != pid)
+  pid_t waited = 0;
+  if (std::chrono::steady_clock::now() >= deadline)
   {
-    return -1;
+    // A child that ended at its limit is reaped here, and its status is its outcome.
+    waited = ::waitpid(pid, &status, WNOHANG);
+    if (waited != pid)
+    {
+      static_cast<void>(::kill(pid, SIGKILL));
+      static_cast<void>(::waitpid(pid, &status, 0));
+      return outcome;
+    }
   }
-  if (!WIFEXITED(status))
+  else
   {
-    return 128 + WTERMSIG(status);
+    // The pipe closed: the child has exited or is exiting.
+    waited = ::waitpid(pid, &status, 0);
+    while (waited == -1 && errno == EINTR)
+    {
+      waited = ::waitpid(pid, &status, 0);
+    }
+    if (waited != pid)
+    {
+      return outcome;
+    }
   }
-  return WEXITSTATUS(status);
+  outcome.finished = true;
+  outcome.code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+  return outcome;
 #endif
 }
+
+/// Runs the child that @p tagSelector selects and requires it to end with status 0 within @p limit.
+auto requireChildSucceeds(const char *tagSelector, std::chrono::seconds limit = kChildLimit) -> void
+{
+  const ChildOutcome child = runChild(tagSelector, limit);
+  INFO("child output:\n" << child.output);
+  REQUIRE(child.finished);
+  REQUIRE(child.code == 0);
+}
+
+/// The exit status of the child that ends at once.
+constexpr int kPromptChildStatus = 42;
+/// How long the child that outlives its limit would run on its own.
+constexpr std::chrono::seconds kSleepingChildRuns {120};
+/// The limit that child outlives.
+constexpr std::chrono::seconds kSleepingChildLimit {1};
+
+/// How long a child whose call a shut-down runtime must end at once may run.
+constexpr std::chrono::seconds kRefusalChildLimit {60};
+/// How long an HTTP exchange may take to end once its runtime has shut down.
+constexpr std::chrono::seconds kShutdownEndsExchange {10};
+/// How long a peer may take to receive a request head.
+constexpr std::chrono::seconds kRequestArrives {10};
+/// Rounds of the race between the start of an exchange and the shutdown of its runtime.
+constexpr int kShutdownRaceRounds = 100;
+
+/// A runtime that is shut down, as the shared runtime is once the process exits.
+auto shutDownRuntime() -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  runtime->shutdown();
+  return runtime;
+}
+
+/// A private runtime with one thread in each pool.
+auto smallRuntime() -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = 1;
+  options.handlerThreads = 1;
+  options.blockingThreads = 1;
+  return mcp::runtime::Runtime::create(options);
+}
+
+/// A peer on the loopback interface that accepts every connection, reads its request head and
+/// never answers. The connections stay open until the peer is destroyed.
+class SilentPeer
+{
+public:
+  SilentPeer()
+  {
+    accept();
+    thread_ = std::thread([this]() -> void { static_cast<void>(context_.run()); });
+  }
+
+  SilentPeer(const SilentPeer &) = delete;
+  SilentPeer(SilentPeer &&) = delete;
+  auto operator=(const SilentPeer &) -> SilentPeer & = delete;
+  auto operator=(SilentPeer &&) -> SilentPeer & = delete;
+
+  ~SilentPeer()
+  {
+    context_.stop();
+    thread_.join();
+  }
+
+  [[nodiscard]] auto endpointUrl() const -> std::string { return "http://127.0.0.1:" + std::to_string(port_) + "/mcp"; }
+
+  /// Waits at most kRequestArrives until @p count request heads have arrived.
+  [[nodiscard]] auto waitForRequests(std::size_t count) -> bool
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return arrived_.wait_for(lock, kRequestArrives, [this, count]() -> bool { return requests_ >= count; });
+  }
+
+private:
+  struct Connection
+  {
+    explicit Connection(boost::asio::ip::tcp::socket accepted)
+      : socket(std::move(accepted))
+    {
+    }
+
+    boost::asio::ip::tcp::socket socket;
+    boost::asio::streambuf head;
+  };
+
+  /// On the peer's thread.
+  auto accept() -> void
+  {
+    acceptor_.async_accept(
+      [this](const boost::system::error_code &error, boost::asio::ip::tcp::socket socket) -> void
+      {
+        if (error)
+        {
+          return;
+        }
+        const auto connection = std::make_shared<Connection>(std::move(socket));
+        connections_.push_back(connection);
+        boost::asio::async_read_until(connection->socket,
+                                      connection->head,
+                                      "\r\n\r\n",
+                                      [this, connection](const boost::system::error_code &readError, std::size_t /*bytes*/) -> void
+                                      {
+                                        if (readError)
+                                        {
+                                          return;
+                                        }
+                                        {
+                                          const std::scoped_lock lock(mutex_);
+                                          ++requests_;
+                                        }
+                                        arrived_.notify_all();
+                                      });
+        accept();
+      });
+  }
+
+  boost::asio::io_context context_;
+  boost::asio::ip::tcp::acceptor acceptor_ {context_, boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0)};
+  std::uint16_t port_ = acceptor_.local_endpoint().port();
+  /// The peer's thread alone.
+  std::vector<std::shared_ptr<Connection>> connections_;
+  std::mutex mutex_;
+  std::condition_variable arrived_;
+  std::size_t requests_ = 0;
+  std::thread thread_;
+};
+
+/// A client of @p peer whose exchanges run on @p runtime.
+auto clientOf(const SilentPeer &peer, std::shared_ptr<mcp::runtime::Runtime> runtime) -> std::shared_ptr<const mcp::transport::http::HttpClientRuntime>
+{
+  mcp::transport::http::HttpClientOptions options;
+  options.endpointUrl = peer.endpointUrl();
+  options.runtime = std::move(runtime);
+  return std::make_shared<const mcp::transport::http::HttpClientRuntime>(std::move(options));
+}
+
+/// execute() of a response that stays open, made on a thread of its own once @p go is ready
+/// (at once when it has no state).
+class StreamedCall
+{
+public:
+  StreamedCall(std::shared_ptr<const mcp::transport::http::HttpClientRuntime> client, std::shared_future<void> go)
+  {
+    const auto ended = std::make_shared<std::promise<std::string>>();
+    outcome_ = ended->get_future();
+    thread_ = std::thread(
+      [client = std::move(client), go = std::move(go), ended]() -> void
+      {
+        if (go.valid())
+        {
+          go.wait();
+        }
+        mcp::transport::http::ServerRequest request;
+        request.method = mcp::transport::http::ServerRequestMethod::kGet;
+        request.streamResponse = true;
+        try
+        {
+          static_cast<void>(client->execute(request));
+          ended->set_value("returned");
+        }
+        catch (const std::exception &error)
+        {
+          ended->set_value(error.what());
+        }
+      });
+  }
+
+  StreamedCall(const StreamedCall &) = delete;
+  StreamedCall(StreamedCall &&) = delete;
+  auto operator=(const StreamedCall &) -> StreamedCall & = delete;
+  auto operator=(StreamedCall &&) -> StreamedCall & = delete;
+
+  /// A call that has not ended is left to the process: its case has failed.
+  ~StreamedCall()
+  {
+    if (thread_.joinable())
+    {
+      thread_.detach();
+    }
+  }
+
+  /// What the call threw ("returned" when it returned), once it has ended within @p bound.
+  [[nodiscard]] auto endWithin(std::chrono::seconds bound) -> std::optional<std::string>
+  {
+    if (outcome_.wait_for(bound) != std::future_status::ready)
+    {
+      return std::nullopt;
+    }
+    thread_.join();
+    return outcome_.get();
+  }
+
+private:
+  std::future<std::string> outcome_;
+  std::thread thread_;
+};
 
 auto runScriptedManualSequence() -> std::vector<int>
 {
@@ -134,6 +527,217 @@ auto runScriptedManualSequence() -> std::vector<int>
   }
   return trace;
 }
+
+#if !defined(_WIN32)
+/// Written by a child below once the SDK calls it made while the process exits ended as documented.
+constexpr std::string_view kLateUseDone = "LATE-SDK-USE: done";
+/// Written by the child of the join case once its witness found what it expects.
+constexpr std::string_view kJoinedOnceDone = "JOINED-ONCE: done";
+/// Written by the child of the runner case once its static object has destroyed its runner.
+constexpr std::string_view kStaticRunnerStopped = "STATIC-RUNNER: stopped";
+/// How long a call that the SDK makes on the shut-down shared runtime may take to end.
+constexpr std::chrono::seconds kLateCallBound {5};
+/// How long a child of the exit cases below may run in all.
+constexpr std::chrono::seconds kExitChildLimit {60};
+/// How long the parked task of the join case waits, once released, for the witness. A witness
+/// that destroys before the exit handler has joined the task finds it still waiting.
+constexpr std::chrono::seconds kWitnessWait {3};
+
+auto writeStderr(std::string_view text) -> void
+{
+  // A failed write while the process exits cannot be reported anywhere.
+  if (::write(STDERR_FILENO, text.data(), text.size()) < 0)
+  {
+    return;
+  }
+}
+
+/// Ends the child at once with @p code: a destructor or an exit handler that runs while the
+/// process exits cannot report through Catch2.
+[[noreturn]] auto failDuringExit(std::string_view what, int code) -> void
+{
+  writeStderr("EXIT-CHILD: " + std::string(what) + "\n");
+  std::_Exit(code);
+}
+
+/// The default runtime once its exit handler has run: it exists and is shut down.
+auto sharedRuntimeAfterExit() -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  std::shared_ptr<mcp::runtime::Runtime> shared = mcp::runtime::Runtime::shared();
+  if (shared == nullptr)
+  {
+    failDuringExit("Runtime::shared() returned null", 3);
+  }
+  if (!shared->isShutdown())
+  {
+    failDuringExit("the shared runtime still runs", 4);
+  }
+  return shared;
+}
+
+/// Makes a Router and a Client on the default runtime once its exit handler has run, and sends a
+/// request through each: each ends within kLateCallBound with an error (the Client may also
+/// refuse the call), and each object is destroyed.
+auto useSdkAfterSharedRuntimeExit() -> void
+{
+  static_cast<void>(sharedRuntimeAfterExit());
+  {
+    mcp::jsonrpc::Router router;
+    router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+    mcp::jsonrpc::Request ping;
+    ping.id = std::int64_t {1};
+    ping.method = "ping";
+    std::future<mcp::jsonrpc::Response> answer = router.sendRequest({}, std::move(ping));
+    if (answer.wait_for(kLateCallBound) != std::future_status::ready)
+    {
+      failDuringExit("a request of a Router did not end", 5);
+    }
+    if (!std::holds_alternative<mcp::jsonrpc::ErrorResponse>(answer.get()))
+    {
+      failDuringExit("a request of a Router was answered without a peer", 6);
+    }
+  }
+  try
+  {
+    const std::shared_ptr<mcp::client::Client> client = mcp::client::Client::create();
+    std::future<mcp::jsonrpc::Response> answer = client->initialize();
+    if (answer.wait_for(kLateCallBound) != std::future_status::ready)
+    {
+      failDuringExit("initialize() of a Client did not end", 7);
+    }
+    if (!std::holds_alternative<mcp::jsonrpc::ErrorResponse>(answer.get()))
+    {
+      failDuringExit("initialize() of a Client was answered without a peer", 8);
+    }
+  }
+  catch (const std::exception &error)
+  {
+    // Refusing the call is a defined outcome as well; it is written down for the record.
+    writeStderr("LATE-SDK-USE: the Client refused: " + std::string(error.what()) + "\n");
+  }
+  writeStderr(std::string(kLateUseDone) + "\n");
+}
+
+/// Posts to @p runtime's handler executor and waits for it to run: the runtime runs.
+auto requireRunning(const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> void
+{
+  auto ran = std::make_shared<std::promise<void>>();
+  auto future = ran->get_future();
+  boost::asio::post(runtime->handlerExecutor(), [ran]() -> void { ran->set_value(); });
+  REQUIRE(future.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+}
+
+/// Constructed before the first use of the SDK in its child process, and so destroyed after the
+/// exit handler of the shared runtime has run ([basic.start.term]).
+class LateSdkUser
+{
+public:
+  LateSdkUser() = default;
+  LateSdkUser(const LateSdkUser &) = delete;
+  LateSdkUser(LateSdkUser &&) = delete;
+  auto operator=(const LateSdkUser &) -> LateSdkUser & = delete;
+  auto operator=(LateSdkUser &&) -> LateSdkUser & = delete;
+  ~LateSdkUser() { useSdkAfterSharedRuntimeExit(); }
+};
+
+/// A task of the shared runtime that is parked on a handler thread when main returns. Never
+/// destroyed: the exit cases read it after static destruction has begun.
+struct ParkedTask
+{
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool entered = false;
+  bool released = false;
+  /// Set by the witness alone, before it checks finished.
+  bool witnessed = false;
+  bool finished = false;
+  /// The shared runtime while main ran.
+  const mcp::runtime::Runtime *runtime = nullptr;
+};
+
+auto parkedTask() -> ParkedTask &
+{
+  static ParkedTask *const task = std::make_unique<ParkedTask>().release();
+  return *task;
+}
+
+/// Registered after the shared runtime exists, so it runs before the runtime's exit handler.
+auto releaseParkedTask() -> void
+{
+  ParkedTask &task = parkedTask();
+  {
+    const std::scoped_lock lock(task.mutex);
+    task.released = true;
+  }
+  task.condition.notify_all();
+}
+
+/// Constructed before the first use of the SDK in its child process, and so destroyed after the
+/// exit handler of the shared runtime has run.
+class JoinWitness
+{
+public:
+  JoinWitness() = default;
+  JoinWitness(const JoinWitness &) = delete;
+  JoinWitness(JoinWitness &&) = delete;
+  auto operator=(const JoinWitness &) -> JoinWitness & = delete;
+  auto operator=(JoinWitness &&) -> JoinWitness & = delete;
+
+  ~JoinWitness()
+  {
+    ParkedTask &task = parkedTask();
+    bool finished = false;
+    {
+      const std::scoped_lock lock(task.mutex);
+      finished = task.finished;
+      task.witnessed = true;
+    }
+    task.condition.notify_all();
+    if (!finished)
+    {
+      failDuringExit("the parked task had not finished: the exit handler did not join the shared runtime's threads", 9);
+    }
+    const std::shared_ptr<mcp::runtime::Runtime> shared = sharedRuntimeAfterExit();
+    if (shared.get() != task.runtime)
+    {
+      failDuringExit("Runtime::shared() returned another runtime than the one main used", 10);
+    }
+    // A shutdown after the exit handler's returns at once: there is nothing left to join.
+    shared->shutdown();
+    // Work posted to the shut-down runtime is destroyed unrun, inside the post.
+    const auto posted = std::make_shared<int>(0);
+    boost::asio::post(shared->ioExecutor(), [posted]() -> void { ++*posted; });
+    boost::asio::post(shared->handlerExecutor(), [posted]() -> void { ++*posted; });
+    boost::asio::post(shared->blockingExecutor(), [posted]() -> void { ++*posted; });
+    if (posted.use_count() != 1 || *posted != 0)
+    {
+      failDuringExit("work posted to the shut-down shared runtime was kept or run", 11);
+    }
+    writeStderr(std::string(kJoinedOnceDone) + "\n");
+  }
+};
+
+/// Constructed before the first use of the SDK in its child process, and so destroyed after the
+/// exit handler of the shared runtime has run, with the runner it owns still started.
+class RunnerOwner
+{
+public:
+  RunnerOwner() = default;
+  RunnerOwner(const RunnerOwner &) = delete;
+  RunnerOwner(RunnerOwner &&) = delete;
+  auto operator=(const RunnerOwner &) -> RunnerOwner & = delete;
+  auto operator=(RunnerOwner &&) -> RunnerOwner & = delete;
+
+  ~RunnerOwner()
+  {
+    static_cast<void>(sharedRuntimeAfterExit());
+    runner.reset();
+    writeStderr(std::string(kStaticRunnerStopped) + "\n");
+  }
+
+  std::unique_ptr<mcp::server::StreamableHttpServerRunner> runner;
+};
+#endif
 
 }  // namespace
 
@@ -202,6 +806,402 @@ TEST_CASE("[cm-runtime-child-exit]", "[.][cm-runtime-child-exit]")
   static_cast<void>(exitTicket->compare_exchange_strong(armed, 2));
 }
 
+#if !defined(_WIN32)
+TEST_CASE("[cm-runtime-child-late-static]", "[.][cm-runtime-child-late-static]")
+{
+  // Before the first use of the SDK: destroyed after the exit handler of the shared runtime.
+  static LateSdkUser lateUser;
+  static_cast<void>(lateUser);
+  requireRunning(mcp::runtime::Runtime::shared());
+}
+
+TEST_CASE("[cm-runtime-child-late-atexit]", "[.][cm-runtime-child-late-atexit]")
+{
+  // Before the first use of the SDK: runs after the exit handler of the shared runtime.
+  REQUIRE(std::atexit(&useSdkAfterSharedRuntimeExit) == 0);
+  requireRunning(mcp::runtime::Runtime::shared());
+}
+
+TEST_CASE("[cm-runtime-child-joined-once]", "[.][cm-runtime-child-joined-once]")
+{
+  // Before the first use of the SDK: destroyed after the exit handler of the shared runtime.
+  static JoinWitness witness;
+  static_cast<void>(witness);
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::shared();
+  // After the shared runtime exists: runs before its exit handler.
+  REQUIRE(std::atexit(&releaseParkedTask) == 0);
+  ParkedTask &task = parkedTask();
+  task.runtime = runtime.get();
+  boost::asio::post(runtime->handlerExecutor(),
+                    [&task]() -> void
+                    {
+                      std::unique_lock<std::mutex> lock(task.mutex);
+                      task.entered = true;
+                      task.condition.notify_all();
+                      static_cast<void>(task.condition.wait_for(lock, kExitChildLimit / 2, [&task]() -> bool { return task.released; }));
+                      // Only the witness's destructor ends this wait early, and a join at exit comes before it.
+                      static_cast<void>(task.condition.wait_for(lock, kWitnessWait, [&task]() -> bool { return task.witnessed; }));
+                      task.finished = true;
+                    });
+  std::unique_lock<std::mutex> lock(task.mutex);
+  REQUIRE(task.condition.wait_for(lock, std::chrono::seconds {5}, [&task]() -> bool { return task.entered; }));
+  // The case returns with the task parked; Catch2's main returns and the process exits.
+}
+
+TEST_CASE("[cm-runtime-child-static-runner]", "[.][cm-runtime-child-static-runner]")
+{
+  // Before the first use of the SDK: destroyed after the exit handler of the shared runtime.
+  static RunnerOwner owner;
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.port = 0;
+  // The runner's transport runs on the shared runtime.
+  owner.runner =
+    std::make_unique<mcp::server::StreamableHttpServerRunner>([]() -> std::shared_ptr<mcp::server::Server> { return mcp::server::Server::create(); }, std::move(options));
+  owner.runner->start();
+  REQUIRE(owner.runner->isRunning());
+  // The case returns with the runner started and no request in flight; the process exits.
+}
+#endif
+
+TEST_CASE("runtime: a static object constructed before the first use of the SDK uses the shut-down shared runtime in its destructor", "[concurrency][cm]")
+{
+#if defined(_WIN32)
+  SKIP("POSIX only: the case reads the output of a child process of this executable");
+#else
+  const ChildOutcome child = runChild("[cm-runtime-child-late-static]", kExitChildLimit);
+  INFO("child output:\n" << child.output);
+  REQUIRE(child.finished);
+  CHECK(child.code == 0);
+  CHECK(child.output.find(kLateUseDone) != std::string::npos);
+#endif
+}
+
+TEST_CASE("runtime: an exit handler registered before the first use of the SDK uses the shut-down shared runtime", "[concurrency][cm]")
+{
+#if defined(_WIN32)
+  SKIP("POSIX only: the case reads the output of a child process of this executable");
+#else
+  const ChildOutcome child = runChild("[cm-runtime-child-late-atexit]", kExitChildLimit);
+  INFO("child output:\n" << child.output);
+  REQUIRE(child.finished);
+  CHECK(child.code == 0);
+  CHECK(child.output.find(kLateUseDone) != std::string::npos);
+#endif
+}
+
+TEST_CASE("runtime: the shared runtime's threads are joined once at exit before the static objects constructed before it are destroyed", "[concurrency][cm]")
+{
+#if defined(_WIN32)
+  SKIP("POSIX only: the case reads the output of a child process of this executable");
+#else
+  const ChildOutcome child = runChild("[cm-runtime-child-joined-once]", kExitChildLimit);
+  INFO("child output:\n" << child.output);
+  REQUIRE(child.finished);
+  CHECK(child.code == 0);
+  CHECK(child.output.find(kJoinedOnceDone) != std::string::npos);
+#endif
+}
+
+TEST_CASE("runtime: a static object constructed before the first use of the SDK destroys its started HTTP runner on the shut-down shared runtime at exit",
+          "[concurrency][cm][cm-runtime-exit-static-runner]")
+{
+#if defined(_WIN32)
+  SKIP("POSIX only: the case reads the output of a child process of this executable");
+#else
+  const ChildOutcome child = runChild("[cm-runtime-child-static-runner]", kExitChildLimit);
+  INFO("child output:\n" << child.output);
+  REQUIRE(child.finished);
+  CHECK(child.code == 0);
+  CHECK(child.output.find(kStaticRunnerStopped) != std::string::npos);
+#endif
+}
+
+TEST_CASE("[cm-runtime-child-http-exchange-shut-down]", "[.][cm-runtime-child-http-exchange-shut-down]")
+{
+  mcp::transport::http::HttpClientOptions options;
+  options.endpointUrl = "http://127.0.0.1:9/mcp";
+  options.runtime = shutDownRuntime();
+  const mcp::transport::http::HttpClientRuntime client(options);
+  mcp::transport::http::ServerRequest request;
+  request.method = mcp::transport::http::ServerRequestMethod::kGet;
+  // A response that stays open is read on the runtime's I/O executor, which runs nothing any more.
+  request.streamResponse = true;
+  REQUIRE_THROWS_WITH(client.execute(request), Catch::Matchers::ContainsSubstring("shut down"));
+}
+
+TEST_CASE("[cm-runtime-child-http-server-shut-down]", "[.][cm-runtime-child-http-server-shut-down]")
+{
+  mcp::transport::http::HttpServerOptions options;
+  options.runtime = shutDownRuntime();
+  mcp::transport::http::HttpServerRuntime server(options);
+  REQUIRE_THROWS_WITH(server.start(), Catch::Matchers::ContainsSubstring("shut down"));
+  CHECK_FALSE(server.isRunning());
+}
+
+TEST_CASE("runtime: an HTTP exchange whose response stays open fails at once on a runtime that is shut down", "[concurrency][cm]")
+{
+  requireChildSucceeds("[cm-runtime-child-http-exchange-shut-down]", kRefusalChildLimit);
+}
+
+TEST_CASE("runtime: an HTTP server refuses to start on a runtime that is shut down", "[concurrency][cm]")
+{
+  requireChildSucceeds("[cm-runtime-child-http-server-shut-down]", kRefusalChildLimit);
+}
+
+TEST_CASE("[cm-runtime-child-http-exchange-in-flight-shutdown]", "[.][cm-runtime-child-http-exchange-in-flight-shutdown]")
+{
+  SilentPeer peer;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = smallRuntime();
+  StreamedCall call(clientOf(peer, runtime), {});
+  // The request is out: the exchange waits on the runtime's I/O thread for the head of the response.
+  REQUIRE(peer.waitForRequests(1));
+  runtime->shutdown();
+  const std::optional<std::string> outcome = call.endWithin(kShutdownEndsExchange);
+  REQUIRE(outcome.has_value());
+  CHECK_THAT(*outcome, Catch::Matchers::ContainsSubstring("shut down"));
+}
+
+TEST_CASE("[cm-runtime-child-http-exchange-shutdown-race]", "[.][cm-runtime-child-http-exchange-shutdown-race]")
+{
+  SilentPeer peer;
+  for (int round = 0; round < kShutdownRaceRounds; ++round)
+  {
+    INFO("round " << round);
+    const std::shared_ptr<mcp::runtime::Runtime> runtime = smallRuntime();
+    std::promise<void> go;
+    const std::shared_future<void> started = go.get_future().share();
+    StreamedCall call(clientOf(peer, runtime), started);
+    std::thread shutter(
+      [runtime, started]() -> void
+      {
+        started.wait();
+        runtime->shutdown();
+      });
+    go.set_value();
+    shutter.join();
+    const std::optional<std::string> outcome = call.endWithin(kShutdownEndsExchange);
+    REQUIRE(outcome.has_value());
+    CHECK_THAT(*outcome, Catch::Matchers::ContainsSubstring("shut down"));
+  }
+}
+
+TEST_CASE("runtime: an HTTP exchange whose response stays open fails at once when its runtime shuts down while it waits for the response", "[concurrency][cm]")
+{
+  requireChildSucceeds("[cm-runtime-child-http-exchange-in-flight-shutdown]", kRefusalChildLimit);
+}
+
+TEST_CASE("runtime: an HTTP exchange whose response stays open ends when its runtime shuts down while the exchange starts", "[concurrency][cm]")
+{
+  requireChildSucceeds("[cm-runtime-child-http-exchange-shutdown-race]", kRefusalChildLimit);
+}
+
+TEST_CASE("runtime: an asynchronous HTTP exchange in flight when its runtime shuts down completes as dropped once the runtime is destroyed", "[concurrency][cm]")
+{
+  struct Delivery
+  {
+    std::mutex mutex;
+    int calls = 0;
+    bool dropped = false;
+    std::thread::id thread;
+  };
+  const auto delivery = std::make_shared<Delivery>();
+  using ResponseCompletion = mcp::detail::Completion<mcp::transport::http::ServerResponse>;
+
+  SilentPeer peer;
+  std::shared_ptr<mcp::runtime::Runtime> runtime = smallRuntime();
+  std::shared_ptr<const mcp::transport::http::HttpClientRuntime> client = clientOf(peer, runtime);
+  mcp::transport::http::ServerRequest request;
+  request.method = mcp::transport::http::ServerRequestMethod::kGet;
+  client->asyncExecute(std::move(request),
+                       ResponseCompletion(boost::asio::any_io_executor {},
+                                          [delivery](ResponseCompletion::Result result) -> void
+                                          {
+                                            const std::scoped_lock lock(delivery->mutex);
+                                            ++delivery->calls;
+                                            const auto *error = std::get_if<ResponseCompletion::Error>(&result);
+                                            delivery->dropped = error != nullptr && error->isDropped();
+                                            delivery->thread = std::this_thread::get_id();
+                                          }));
+  REQUIRE(peer.waitForRequests(1));
+
+  runtime->shutdown();
+  {
+    // The shutdown has joined the runtime's threads, the only ones that could complete the exchange.
+    const std::scoped_lock lock(delivery->mutex);
+    CHECK(delivery->calls == 0);
+  }
+
+  // The exchange stays in the runtime's stopped I/O context, which ends with the runtime.
+  client.reset();
+  runtime.reset();
+  const std::scoped_lock lock(delivery->mutex);
+  CHECK(delivery->calls == 1);
+  CHECK(delivery->dropped);
+  CHECK(delivery->thread == std::this_thread::get_id());
+}
+
+namespace
+{
+
+/// How long a shutdown that ends what waits for it may take.
+constexpr std::chrono::seconds kShutdownReturns {5};
+/// How long the handler below waits for its reply: longer than kShutdownReturns, so a shutdown
+/// that waits for the handler instead of ending its request misses that bound.
+constexpr std::chrono::seconds kHandlerWaitsForReply {10};
+constexpr std::string_view kRuntimeShutdownMessage = "Runtime shut down before response was received.";
+
+auto messageOf(const mcp::jsonrpc::Response &response) -> std::string
+{
+  const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&response);
+  return error != nullptr ? error->error.message : std::string();
+}
+
+}  // namespace
+
+// A request handler of a router waits for the answer to a request it sent through that router,
+// and the peer never answers. The runtime's shutdown joins the handler thread: it returns only
+// because it ends that request first, and the handler's own request is answered.
+TEST_CASE("runtime: shutdown() returns while a handler waits for the answer to a request its router sent", "[concurrency][cm]")
+{
+  struct HandlerProbe
+  {
+    std::promise<void> waiting;
+    std::once_flag waitingOnce;
+    std::mutex mutex;
+    bool replyEnded = false;
+    std::string replyError;
+    std::optional<mcp::jsonrpc::Response> answer;
+  };
+  const auto probe = std::make_shared<HandlerProbe>();
+  std::future<void> handlerWaiting = probe->waiting.get_future();
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = smallRuntime();
+  mcp::jsonrpc::RouterOptions options;
+  options.runtime = runtime;
+  mcp::jsonrpc::Router router(options);
+  // The peer never answers.
+  router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+  mcp::jsonrpc::Router *const routerPtr = &router;
+  router.registerRequestHandler("test/ask",
+                                [routerPtr, probe](const mcp::jsonrpc::RequestContext &context, const mcp::jsonrpc::Request &request) -> std::future<mcp::jsonrpc::Response>
+                                {
+                                  mcp::jsonrpc::Request question;
+                                  question.id = std::int64_t {100};
+                                  question.method = "test/silent";
+                                  std::future<mcp::jsonrpc::Response> reply = routerPtr->sendRequest(context, std::move(question));
+                                  std::call_once(probe->waitingOnce, [&probe]() -> void { probe->waiting.set_value(); });
+                                  if (reply.wait_for(kHandlerWaitsForReply) == std::future_status::ready)
+                                  {
+                                    const mcp::jsonrpc::Response replied = reply.get();
+                                    const std::scoped_lock lock(probe->mutex);
+                                    probe->replyEnded = true;
+                                    probe->replyError = messageOf(replied);
+                                  }
+                                  mcp::jsonrpc::SuccessResponse success;
+                                  success.id = request.id;
+                                  success.result = mcp::jsonrpc::JsonValue::object();
+                                  std::promise<mcp::jsonrpc::Response> answer;
+                                  answer.set_value(mcp::jsonrpc::Response {std::move(success)});
+                                  return answer.get_future();
+                                });
+
+  mcp::jsonrpc::Request ask;
+  ask.id = std::int64_t {1};
+  ask.method = "test/ask";
+  router.dispatchInbound(mcp::jsonrpc::RequestContext {},
+                         ask,
+                         mcp::detail::Completion<mcp::jsonrpc::Response>(
+                           [probe](mcp::detail::Completion<mcp::jsonrpc::Response>::Result result) -> void
+                           {
+                             const std::scoped_lock lock(probe->mutex);
+                             if (auto *response = std::get_if<mcp::jsonrpc::Response>(&result); response != nullptr)
+                             {
+                               probe->answer = std::move(*response);
+                             }
+                           }));
+  REQUIRE(handlerWaiting.wait_for(kRequestArrives) == std::future_status::ready);
+
+  const auto shutdownReturned = std::make_shared<std::promise<void>>();
+  std::future<void> returned = shutdownReturned->get_future();
+  std::thread shutdown(
+    [runtime, shutdownReturned]() -> void
+    {
+      runtime->shutdown();
+      shutdownReturned->set_value();
+    });
+  const bool returnedInTime = returned.wait_for(kShutdownReturns) == std::future_status::ready;
+  shutdown.join();
+
+  CHECK(returnedInTime);
+  router.stop();
+  const std::scoped_lock lock(probe->mutex);
+  CHECK(probe->replyEnded);
+  CHECK(probe->replyError == kRuntimeShutdownMessage);
+  // The handler returned, and its answer is the one its request got.
+  REQUIRE(probe->answer.has_value());
+  CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(*probe->answer));
+}
+
+// A client over the loopback interface whose peer never answers: the initialize request is in
+// flight, with its HTTP exchange, when the client's runtime shuts down. Its future is ready when
+// shutdown() returns, and the client's stop() afterwards returns. The exchange stays in the
+// runtime's stopped I/O context, which ends only with the runtime: it holds nothing that keeps
+// the client or the runtime alive once the application has let go of both.
+TEST_CASE("runtime: a client request over HTTP in flight when the client's runtime shuts down ends and stop() afterwards returns", "[concurrency][cm]")
+{
+  SilentPeer peer;
+  std::shared_ptr<mcp::runtime::Runtime> runtime = smallRuntime();
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  std::shared_ptr<mcp::client::Client> client = mcp::client::Client::create(sessionOptions);
+  REQUIRE(client != nullptr);
+  mcp::transport::http::HttpClientOptions httpOptions;
+  httpOptions.endpointUrl = peer.endpointUrl();
+  client->connectHttp(httpOptions);
+  client->start();
+
+  std::future<mcp::jsonrpc::Response> initialized = client->initialize();
+  REQUIRE(peer.waitForRequests(1));
+  REQUIRE(initialized.wait_for(std::chrono::milliseconds {0}) == std::future_status::timeout);
+
+  runtime->shutdown();
+
+  const bool ready = initialized.wait_for(std::chrono::milliseconds {0}) == std::future_status::ready;
+  const auto stopped = std::make_shared<std::promise<void>>();
+  std::future<void> stopReturned = stopped->get_future();
+  std::thread stopper(
+    [client, stopped]() -> void
+    {
+      client->stop();
+      stopped->set_value();
+    });
+  const bool stopInTime = stopReturned.wait_for(kShutdownReturns) == std::future_status::ready;
+  if (!stopInTime)
+  {
+    stopper.detach();
+    FAIL("Client::stop() did not return after the client's runtime shut down");
+  }
+  stopper.join();
+
+  REQUIRE(ready);
+  CHECK(messageOf(initialized.get()) == kRuntimeShutdownMessage);
+
+  const std::weak_ptr<mcp::lifecycle::Session> sessionAlive = client->session();
+  const std::weak_ptr<mcp::runtime::Runtime> runtimeAlive = runtime;
+  client.reset();
+  runtime.reset();
+  sessionOptions.runtime.reset();
+  const auto released = [&sessionAlive, &runtimeAlive]() -> bool { return sessionAlive.expired() && runtimeAlive.expired(); };
+  const auto releaseBound = std::chrono::steady_clock::now() + kShutdownReturns;
+  while (!released() && std::chrono::steady_clock::now() < releaseBound)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds {1});
+  }
+  CHECK(sessionAlive.expired());
+  CHECK(runtimeAlive.expired());
+}
+
 TEST_CASE("runtime: runOne on a manual runtime runs exactly one callable", "[concurrency][cm][CM-P-007]")
 {
   auto runtime = mcp::runtime::Runtime::manual();
@@ -240,14 +1240,44 @@ TEST_CASE("runtime: a scripted sequence on a manual runtime is reproducible", "[
   }
 }
 
-TEST_CASE("runtime: the shared runtime is destroyed at process exit with work pending", "[concurrency][cm][CM-P-009]")
+TEST_CASE("runtime: the shared runtime is shut down at process exit with work pending", "[concurrency][cm][CM-P-009]")
 {
-  REQUIRE(runChildTestCase("[cm-runtime-child-pending]") == 0);
+  requireChildSucceeds("[cm-runtime-child-pending]");
 }
 
 TEST_CASE("runtime: exit from a handler thread ends the process with status 0", "[concurrency][cm][CM-P-010]")
 {
-  REQUIRE(runChildTestCase("[cm-runtime-child-exit]") == 0);
+  requireChildSucceeds("[cm-runtime-child-exit]");
+}
+
+TEST_CASE("[cm-runtime-child-prompt-status]", "[.][cm-runtime-child-prompt-status]")
+{
+  std::_Exit(kPromptChildStatus);
+}
+
+TEST_CASE("[cm-runtime-child-outlives-limit]", "[.][cm-runtime-child-outlives-limit]")
+{
+  std::this_thread::sleep_for(kSleepingChildRuns);
+}
+
+TEST_CASE("runtime test helper: a child is waited for up to its limit and ended once the limit has passed", "[concurrency][cm]")
+{
+  // Both branches of runChild on every platform, the end of a child at its limit included: the
+  // Windows branch of that path ran nowhere else.
+  const ChildOutcome prompt = runChild("[cm-runtime-child-prompt-status]");
+  INFO("prompt child output:\n" << prompt.output);
+  REQUIRE(prompt.finished);
+  CHECK(prompt.code == kPromptChildStatus);
+
+  const auto started = std::chrono::steady_clock::now();
+  const ChildOutcome sleeping = runChild("[cm-runtime-child-outlives-limit]", kSleepingChildLimit);
+  const auto returnedAfter = std::chrono::steady_clock::now() - started;
+  INFO("sleeping child output:\n" << sleeping.output);
+  CHECK_FALSE(sleeping.finished);
+  CHECK(sleeping.code == -1);
+  // runChild returns only once its child has ended; long before the child would have ended on its
+  // own, so the helper ended it.
+  CHECK(returnedAfter < kSleepingChildRuns / 2);
 }
 
 TEST_CASE("runtime: the last reference to a private runtime is dropped on one of its own threads", "[concurrency][cm][CM-P-011]")

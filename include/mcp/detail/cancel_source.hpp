@@ -14,17 +14,19 @@ namespace mcp::detail
 {
 
 /**
- * @brief Cooperative cancellation tree whose callbacks always execute on their registered strand.
+ * @brief Cooperative cancellation tree whose callbacks execute on their registered strand.
  *
  * Internal SDK primitive (`mcp::detail`, no ABI or API stability promise).
  *
  * - `CancelSource::cancel()` marks this source (and any child sources) cancelled and posts every
- *   registered callback onto its associated strand — never running user or operation callbacks
- *   inline on the thread that requested cancellation.
+ *   callback registered with `Token::subscribe()` onto its associated strand — never running user
+ *   or operation callbacks inline on the thread that requested cancellation.
  * - Registering on an already-cancelled `CancelToken` likewise posts the callback onto the given
  *   strand rather than running it inline on the caller's stack.
+ * - `Token::subscribeInline()` is the one exception, for leaf work of the SDK alone: its callback
+ *   runs on the thread that cancels (see there), so it needs no thread of any executor.
  * - Releasing or destroying a `Registration` prevents its callback from running if it has not yet
- *   executed.
+ *   started. It does not wait for a callback that is running on another thread.
  */
 class MCP_SDK_EXPORT CancelSource
 {
@@ -78,9 +80,33 @@ public:
     /// Registers @p callback to be posted to @p strand upon cancellation.
     [[nodiscard]] auto subscribe(Strand strand, Callback callback) const -> Registration;
 
+    /// SDK-internal: registers @p callback to run on the thread that cancels the source (or an
+    /// ancestor), inside `cancel()`, once the source's lock is released. On a source that is
+    /// cancelled already, it runs at once on the calling thread, inside this call.
+    ///
+    /// For leaf work of the SDK only (offering an answer to a waiting caller, aborting an
+    /// exchange): the callback must not block, must not call application code, and must not take
+    /// a lock that any thread holds while it calls `cancel()`. A callback that is running when
+    /// the registration is released may still be running after `release()` returns, as a posted
+    /// callback may be on its strand: it must own (share) everything it touches.
+    ///
+    /// Destroying objects the application owns is the one effect on application code a callback
+    /// may have: the HTTP server's callback on the runtime's shutdown token destroys the
+    /// continuations and responses of the application still queued for its connections, which
+    /// no strand of the shut-down runtime runs any more. It never calls them. The runtime's own
+    /// drain does the same with the work it never ran: a function still queued on its executors
+    /// when it shuts down is destroyed, unrun, on the draining thread. A destructor of such an
+    /// object therefore runs inside `cancel()` - for the runtime's token, inside
+    /// `Runtime::shutdown()` - and must not block on the runtime: it must not wait for work on
+    /// its executors, for its threads or for its shutdown.
+    [[nodiscard]] auto subscribeInline(Callback callback) const -> Registration;
+
   private:
     friend class CancelSource;
     explicit Token(std::shared_ptr<State> state) noexcept;
+
+    /// Registers @p slot, or delivers it at once when the source is cancelled already.
+    [[nodiscard]] auto add(std::shared_ptr<SlotState> slot) const -> Registration;
 
     std::shared_ptr<State> state_;
   };
@@ -127,7 +153,8 @@ public:
   /// True once `cancel()` has been called on this source or an ancestor.
   [[nodiscard]] auto isCancelled() const noexcept -> bool;
 
-  /// Requests cancellation and posts all active callbacks onto their registered strands.
+  /// Requests cancellation: runs the inline callbacks on this thread and posts all other active
+  /// callbacks onto their registered strands.
   auto cancel() noexcept -> void;
 
 private:

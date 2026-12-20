@@ -84,15 +84,29 @@ struct Server::Core::TaskStatusObserverState
   jsonrpc::OutboundMessageSender outboundMessageSender;
 };
 
+/// Refuses a router override that names another runtime than the server's: its router would run
+/// the request handlers there while the task work and the ordered callbacks run on the server's.
+static auto checkedServerRuntime(const std::shared_ptr<runtime::Runtime> &serverRuntime, std::string_view field, const ServerConfiguration &configuration)
+  -> std::shared_ptr<runtime::Runtime>
+{
+  if (configuration.routerOptionsOverride.has_value() && configuration.routerOptionsOverride->runtime != nullptr && configuration.routerOptionsOverride->runtime != serverRuntime)
+  {
+    throw std::invalid_argument("Server: ServerConfiguration::routerOptionsOverride->runtime names another runtime than " + std::string(field)
+                                + "; a server and its router run on one runtime, so leave the override's runtime empty or name the same one");
+  }
+  return serverRuntime;
+}
+
+/// The one runtime of a server and its router; see ServerConfiguration::runtime.
 static auto resolveServerRuntime(const ServerConfiguration &configuration) -> std::shared_ptr<runtime::Runtime>
 {
   if (configuration.runtime != nullptr)
   {
-    return configuration.runtime;
+    return checkedServerRuntime(configuration.runtime, "ServerConfiguration::runtime", configuration);
   }
   if (configuration.sessionOptions.runtime != nullptr)
   {
-    return configuration.sessionOptions.runtime;
+    return checkedServerRuntime(configuration.sessionOptions.runtime, "ServerConfiguration::sessionOptions.runtime", configuration);
   }
   if (configuration.routerOptionsOverride.has_value() && configuration.routerOptionsOverride->runtime != nullptr)
   {
@@ -110,7 +124,13 @@ auto Server::create(lifecycle::session::SessionOptions options) -> std::shared_p
 
 auto Server::create(ServerConfiguration configuration) -> std::shared_ptr<Server>
 {
-  auto session = std::make_shared<lifecycle::Session>(configuration.sessionOptions);
+  // The session runs on the server's runtime unless its options name one.
+  lifecycle::session::SessionOptions sessionOptions = configuration.sessionOptions;
+  if (sessionOptions.runtime == nullptr)
+  {
+    sessionOptions.runtime = resolveServerRuntime(configuration);
+  }
+  auto session = std::make_shared<lifecycle::Session>(std::move(sessionOptions));
   return std::make_shared<Server>(std::move(session), std::move(configuration));
 }
 
@@ -184,12 +204,15 @@ auto Server::Core::create(std::shared_ptr<lifecycle::Session> session, ServerCon
 Server::Core::Core(std::shared_ptr<lifecycle::Session> session, ServerConfiguration configuration)  // NOLINT(readability-function-cognitive-complexity)
   : session_(std::move(session))
   , configuration_(std::move(configuration))
+  , runtime_(resolveServerRuntime(configuration_))
   , router_(
       [&]() -> jsonrpc::RouterOptions
       {
         jsonrpc::RouterOptions opts;
         opts.errorReporter = configuration_.sessionOptions.errorReporter;
-        opts.runtime = resolveServerRuntime(configuration_);
+        // The router runs on the server's runtime; resolveServerRuntime refused an override that
+        // names another one.
+        opts.runtime = runtime_;
         // D5: request handlers run concurrently by default; the session's
         // handlerConcurrency option (SessionOptions::handlerConcurrency, the
         // client's mirror) selects HandlerConcurrency::kSerial.
@@ -202,14 +225,9 @@ Server::Core::Core(std::shared_ptr<lifecycle::Session> session, ServerConfigurat
           {
             opts.errorReporter = overrideOpts.errorReporter;
           }
-          if (overrideOpts.runtime != nullptr)
-          {
-            opts.runtime = overrideOpts.runtime;
-          }
         }
         return opts;
       }())
-  , runtime_(resolveServerRuntime(configuration_))
 {
   if (!session_)
   {
@@ -513,6 +531,22 @@ auto Server::Core::cancelTasksThenStopOutboundRequests() -> void
   // trips) and reject new ones before joining workers so workers awaiting
   // Server::sendRequest().get() cannot deadlock shutdown.
   router_.stopOutboundRequests("Server is shutting down.");
+}
+
+auto Server::Core::isCallingThreadInside() const noexcept -> bool
+{
+  if (jsonrpc::detail::RouterAccess::isCallingThreadInside(router_))
+  {
+    return true;
+  }
+  if (!taskWorkers_)
+  {
+    return false;
+  }
+  // Task work runs as a frame of the epoch it was started in; asking an epoch
+  // about the calling thread takes no lock.
+  const std::scoped_lock lock(taskWorkers_->mutex);
+  return std::any_of(taskEpochs_.begin(), taskEpochs_.end(), [](const std::shared_ptr<::mcp::detail::AsyncScope> &epoch) -> bool { return epoch->isCurrentThreadActive(); });
 }
 
 auto Server::Core::cancelTaskWorkers() -> void

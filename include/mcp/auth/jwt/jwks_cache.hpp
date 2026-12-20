@@ -102,7 +102,7 @@ public:
   /// an outage.
   [[nodiscard]] auto resolve(jose::JwsAlgorithm algorithm, const std::optional<std::string> &keyId, std::size_t maxCandidates) const -> KeyResolution;
 
-  /// resolve() for a caller that must not wait, such as a server's I/O thread. The refresh
+  /// resolve() for a caller that must not wait, such as a thread of a server's runtime. The refresh
   /// rules are the same; the calling thread neither waits nor runs a retrieval (unless the
   /// refresh executor runs its task inline).
   ///

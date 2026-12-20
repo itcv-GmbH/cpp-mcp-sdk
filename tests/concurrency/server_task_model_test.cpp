@@ -3,23 +3,31 @@
 // Task work runs as scope-tracked work on the handler executor of the
 // server's runtime: no thread per task, stop() from a task work function
 // returns and waits for no frame that is not itself stopping, and a task
-// started after stop() is refused and ends cancelled.
+// started after stop() is refused and ends cancelled. The negotiated state of
+// the session may be read while initialize is handled.
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/sdk/version.hpp>
 #include <mcp/server/all.hpp>
 #include <mcp/util/all.hpp>
 
@@ -464,4 +472,70 @@ TEST_CASE("server: tasks/result for a running task parks no thread while it wait
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(resultResponse));
   const JsonValue result = tsk_test::successResult(resultResponse);
   REQUIRE(result["content"][0]["text"].as<std::string>() == "slow done");
+}
+
+namespace
+{
+
+constexpr auto kBound = std::chrono::seconds(10);
+constexpr std::size_t kReadsAfterInitialize = 100;
+
+auto legacyInitializeRequest() -> mcp::jsonrpc::Request
+{
+  mcp::jsonrpc::Request initialize;
+  initialize.id = std::int64_t {0};
+  initialize.method = "initialize";
+  initialize.params = JsonValue::parse(R"({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"legacy","version":"1.0.0"}})");
+  return initialize;
+}
+
+}  // namespace
+
+TEST_CASE("server: session accessors are safe during initialize", "[concurrency][cm][CM-P-146]")
+{
+  const auto server = tsk_test::makeServer(std::make_shared<ObservedTaskStore>(), false);
+  server->setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+  server->start();
+  const std::shared_ptr<mcp::lifecycle::Session> session = server->session();
+
+  // Reads every accessor of the negotiated state, over and over, while initialize is handled.
+  // Each value it sees is whole: the empty one, or the negotiated one.
+  const std::string_view negotiatedVersion = mcp::sdk::kProtocolVersion20251125;
+  std::atomic<bool> stopReading {false};
+  std::atomic<std::size_t> reads {0};
+  std::atomic<bool> whole {true};
+  std::thread reader(
+    [&session, &stopReading, &reads, &whole, negotiatedVersion]() -> void
+    {
+      while (!stopReading.load())
+      {
+        const std::optional<mcp::lifecycle::session::NegotiatedParameters> &parameters = session->negotiatedParameters();
+        const std::optional<std::string_view> version = session->negotiatedProtocolVersion();
+        static_cast<void>(session->state());
+        static_cast<void>(session->canSendRequest("sampling/createMessage"));
+        static_cast<void>(session->canHandleRequest("tools/call"));
+
+        const bool allWhole = (!parameters.has_value() || parameters->protocolVersion() == negotiatedVersion) && (!version.has_value() || *version == negotiatedVersion);
+        if (!allWhole)
+        {
+          whole.store(false);
+        }
+        reads.fetch_add(1);
+      }
+    });
+
+  const bool readerStarted = waitUntil([&reads]() -> bool { return reads.load() > 0; }, kBound);
+  std::future<Response> initialized = server->handleRequest({}, legacyInitializeRequest());
+  const bool answered = initialized.wait_for(kBound) == std::future_status::ready && std::holds_alternative<mcp::jsonrpc::SuccessResponse>(initialized.get());
+  const std::size_t readsAtAnswer = reads.load();
+  const bool readAfterwards = waitUntil([&reads, readsAtAnswer]() -> bool { return reads.load() > readsAtAnswer + kReadsAfterInitialize; }, kBound);
+  stopReading.store(true);
+  reader.join();
+  server->stop();
+
+  REQUIRE(readerStarted);
+  REQUIRE(answered);
+  CHECK(readAfterwards);
+  CHECK(whole.load());
+  CHECK(session->negotiatedProtocolVersion() == std::optional<std::string_view>(negotiatedVersion));
 }

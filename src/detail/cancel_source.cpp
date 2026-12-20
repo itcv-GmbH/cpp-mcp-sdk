@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -16,11 +17,12 @@ namespace mcp::detail
 
 struct CancelSource::SlotState
 {
-  Strand strand;
+  /// Unset for a callback that runs on the cancelling thread (Token::subscribeInline()).
+  std::optional<Strand> strand;
   Callback callback;
   std::atomic<bool> active {true};
 
-  SlotState(Strand strandIn, Callback callbackIn)
+  SlotState(std::optional<Strand> strandIn, Callback callbackIn)
     : strand(std::move(strandIn))
     , callback(std::move(callbackIn))
   {
@@ -46,15 +48,21 @@ struct CancelSource::SlotState
       // Cancellation callbacks must not escape onto executor worker threads.
     }
   }
-  static auto postCallback(const std::shared_ptr<SlotState> &slot) noexcept -> void
+  /// Runs an inline callback on the calling thread; posts any other one onto its strand.
+  static auto deliver(const std::shared_ptr<SlotState> &slot) noexcept -> void
   {
     if (slot == nullptr)
     {
       return;
     }
+    if (!slot->strand.has_value())
+    {
+      slot->invokeIfActive();
+      return;
+    }
     try
     {
-      boost::asio::post(slot->strand, [slot]() -> void { slot->invokeIfActive(); });
+      boost::asio::post(*slot->strand, [slot]() -> void { slot->invokeIfActive(); });
     }
     catch (...)
     {
@@ -90,7 +98,7 @@ struct CancelSource::State : std::enable_shared_from_this<CancelSource::State>
 
     for (const auto &entry : localSlots)
     {
-      SlotState::postCallback(entry.second);
+      SlotState::deliver(entry.second);
     }
 
     for (const auto &weakChild : localChildren)
@@ -179,8 +187,20 @@ auto CancelSource::Token::subscribe(Strand strand, Callback callback) const -> R
   {
     return {};
   }
+  return add(std::make_shared<SlotState>(std::move(strand), std::move(callback)));
+}
 
-  auto slot = std::make_shared<SlotState>(std::move(strand), std::move(callback));
+auto CancelSource::Token::subscribeInline(Callback callback) const -> Registration
+{
+  if (state_ == nullptr || !callback)
+  {
+    return {};
+  }
+  return add(std::make_shared<SlotState>(std::nullopt, std::move(callback)));
+}
+
+auto CancelSource::Token::add(std::shared_ptr<SlotState> slot) const -> Registration
+{
   bool alreadyCancelled = false;
   std::uint64_t slotId = 0;
   {
@@ -198,7 +218,7 @@ auto CancelSource::Token::subscribe(Strand strand, Callback callback) const -> R
 
   if (alreadyCancelled)
   {
-    SlotState::postCallback(slot);
+    SlotState::deliver(slot);
     return {state_, 0, std::move(slot)};
   }
 

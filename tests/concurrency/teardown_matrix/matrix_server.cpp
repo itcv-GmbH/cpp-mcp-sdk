@@ -57,6 +57,9 @@
 // exchange of the peer (the stopping request, the held request, the parked request, the listen stream) is the
 // peer's view of "every inbound request is answered or dropped" (plan 6.5, step 2). The peer is a separate actor,
 // so that view is judged with the bounded wait of expectReadyAfterFrame.
+// A stop or drop of a runner made from inside the tool handler that is to answer the request returns only once the
+// deferred-request timeout has answered that request (StreamableHttpServerRunner::stop()); the runner cells of origin
+// request-handler set that timeout to kHandlerAnswerTimeout and widen bound (b) by it.
 // After a stop the peer sends late input: on stdio the late answers and the notification "cm/late" (its handler
 // counts); on HTTP one POST of "cm/late", refused once the runtime is down. After a stdio drop the peer still
 // writes "cm/late" into the stream: a read loop that ~StdioServerRunner did not end reads it.
@@ -162,6 +165,8 @@ constexpr std::chrono::milliseconds kCallbackBackstop {30000};
 constexpr std::chrono::milliseconds kExchangeBackstop {30000};
 /// Bound of the late POST after a stop (the runtime is down: it is refused at once).
 constexpr std::chrono::milliseconds kLateExchangeBound {2000};
+/// The deferred-request timeout of a runner whose tool handler stops or drops it.
+constexpr std::chrono::milliseconds kHandlerAnswerTimeout {1000};
 /// Slice of the blocking read of a live SSE tail.
 constexpr std::chrono::milliseconds kLiveReadSlice {100};
 /// Pause between two cancellations of an exchange that is being torn down.
@@ -821,6 +826,21 @@ auto sendProgressRequest(const std::shared_ptr<Rig> &rig, const jsonrpc::Request
     }
   };
   return sendOutbound(*rig, context, kProgressRequestId, std::move(options), true);
+}
+
+/// Waits (at most kSetupBound) until @p server's session operates: it has handled notifications/initialized.
+auto awaitOperating(const Server &server) -> bool
+{
+  const Clock::time_point deadline = Clock::now() + kSetupBound;
+  while (server.session()->state() != session::SessionState::kOperating)
+  {
+    if (Clock::now() >= deadline)
+    {
+      return false;
+    }
+    std::this_thread::yield();
+  }
+  return true;
 }
 
 auto armedTimeout(const Cell &cell) -> std::chrono::milliseconds
@@ -1695,6 +1715,13 @@ auto runRunnerCell(const Cell &cell, Protocol protocol) -> CellOutcome
   options.transportOptions.http.requireSessionId = !stateless;
   options.transportOptions.http.workerThreadCount = kIoWorkerCount;
   options.transportOptions.http.errorReporter = [counter](const mcp::sdk::ErrorEvent &event) -> void { counter->hit("http error reporter: " + std::string(event.component())); };
+  if (cell.origin == cm_matrix::kOriginRequestHandler)
+  {
+    options.transportOptions.http.deferredRequestTimeout = kHandlerAnswerTimeout;
+    probe.widenStopBound(cm_matrix::kStopBound + kHandlerAnswerTimeout,
+                         "a stop or drop made from inside the tool handler that is to answer the request returns only once the deferred-request timeout ("
+                           + std::to_string(kHandlerAnswerTimeout.count()) + " ms here) has answered that request");
+  }
   if (verifierOrigin || deferred)
   {
     options.transportOptions.http.authorization = authorizationOptions(std::make_shared<MatrixVerifier>(rig));
@@ -1795,6 +1822,13 @@ auto runRunnerCell(const Cell &cell, Protocol protocol) -> CellOutcome
       {
         problem("notifications/initialized was not accepted: " + describe(*acknowledged));
       }
+    }
+    // The 202 confirms the routing of notifications/initialized, not its handling, which runs on
+    // the handler executor; the session's server sends no request before it has handled it.
+    const std::shared_ptr<Server> sessionServer = rig->lockServer();
+    if (ready && (sessionServer == nullptr || !awaitOperating(*sessionServer)))
+    {
+      problem("the session's server did not handle notifications/initialized");
     }
   }
   jsonrpc::RequestContext sessionContext;

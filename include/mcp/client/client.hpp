@@ -123,7 +123,11 @@ namespace mcp::client
  * - A ResponseCallback (sendRequestAsync) runs once, on the handler executor too, one at a time
  *   with the notification handlers and in the order the responses arrived. It gets an error
  *   response when the request could not be sent, timed out, or was still pending when stop()
- *   ran; stop() returns after the callback has run.
+ *   ran; stop() returns after the callback has run. A request still pending when the client's
+ *   runtime shuts down gets the error "Runtime shut down before response was received.". Its
+ *   callback does not run on the thread that shuts the runtime down: like every callback queued
+ *   once the runtime is shut down (see the next item), it runs on a thread of the application
+ *   that calls the client, at the latest in stop() or the destructor.
  * - The ErrorReporter of the session options is called on the handler executor as well, in the
  *   queue of the notification handlers, whatever thread found the error. A report whose turn
  *   comes after stop() has begun is dropped. Two exceptions: what create() reports while it
@@ -481,9 +485,10 @@ public:
   /// transport and the pending requests at the end of @p timeout: that stop goes on, and
   /// this call has changed nothing.
   /// @p timeout bounds what the call waits for, not what it runs itself: the stop() of a
-  /// transport of the application, the shutdown of a stdio child (transport::StdioClientOptions),
-  /// the session DELETE (at most as long as @p timeout leaves), and the queued callbacks that
-  /// a call on runtime::Runtime::manual() or on a thread of the handler executor runs.
+  /// transport of the application, the shutdown of a stdio child (with the default waits of
+  /// transport::StdioSubprocessShutdownOptions), the session DELETE (at most as long as
+  /// @p timeout leaves), and the queued callbacks that a call on runtime::Runtime::manual() or
+  /// on a thread of the handler executor runs.
   [[nodiscard]] auto stop(std::chrono::milliseconds timeout) -> bool;
   auto sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options = {})

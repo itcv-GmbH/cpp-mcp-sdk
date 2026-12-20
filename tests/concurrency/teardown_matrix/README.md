@@ -106,6 +106,7 @@ the callback overload of `sendRequest` from RTR) marks a cell that becomes appli
 | `teardown matrix: every cell of the plan is listed exactly once` | `[CM-N-701]` | the product of the axes equals the union of the tables; no unknown or duplicated id; every `na`/`unimplemented` has a reason; every `prefix` has an observed result; table and object files agree on `na` |
 | `teardown matrix: the cells that pass today still pass` | `[CM-P-701]` | runs every `pass` cell in this process, one after the other, and requires all three effects; prints one `CM-MATRIX-CELL` line per cell |
 | `teardown matrix: one cell` | `[.][cm-matrix-cell]` (hidden) | runs the cell named by `MCP_CM_MATRIX_CELL`; used by `run_cells.py` |
+| `teardown matrix: no cell is left to do` | `[CM-P-702]` | requires zero `prefix` and zero `unimplemented` cells; prints one `CM-MATRIX-OPEN` line per such cell and one `CM-MATRIX-COUNT` line per object. A defect a cell shows from now on is fixed, or the cell stays `prefix` and this case fails |
 
 ## run_cells.py
 

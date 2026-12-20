@@ -33,8 +33,12 @@ struct ProgressUpdate
  * implementation provided by the user.
  *
  * @par Callback Threading Rules:
- * - Serial invocation per progress token, router/I/O thread
- * - Must be fast and non-blocking
+ * - Runs on the handler executor of the router's runtime, in the router's ordered callback
+ *   queue: one callback at a time, in the order the notifications arrived, never on an I/O
+ *   thread and never under a lock of the router (on runtime::Runtime::manual(): when the
+ *   runtime is polled)
+ * - Must be fast and non-blocking: a callback that blocks holds back every callback queued
+ *   behind it
  * - Exceptions are caught and reported via the error reporter
  *
  * @section Exceptions

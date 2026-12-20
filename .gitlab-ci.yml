@@ -70,6 +70,9 @@ stages:
 # ---------------------------------------------------------------------------
 # Codebase enforcement checks (naming, include policy, namespace layout,
 # index hygiene, version consistency, extension scenario registry + tooling).
+# The job is also lane L7 of the concurrency plan: it writes the policy record
+# (check_concurrency_policy.py --record, plan section 6.9) and its lane
+# metadata, from which evidence:collect builds the L7 evidence record.
 # ---------------------------------------------------------------------------
 
 lint:codebase-checks:
@@ -77,10 +80,33 @@ lint:codebase-checks:
   image: python:3.12-slim
   tags: [linux, docker]
   timeout: 30m
+  variables:
+    # The commit whose allow-list is the T0 baseline (plan section 6.9): the
+    # record's no-unapproved-entry check compares the allow-list with it.
+    CM_POLICY_T0_COMMIT: 69bf20e28336429de8cc92a2030802fe762a7ddb
   before_script:
     - apt-get update -qq
     - apt-get install -y -qq --no-install-recommends git
   script:
+    - rm -rf build/ci/policy build/ci/evidence-meta
+    - mkdir -p build/ci/policy
+    - started_at="$(date -u +%FT%TZ)"
+    - git fetch --quiet --depth=1 origin "$CM_POLICY_T0_COMMIT"
+    - git show FETCH_HEAD:tools/checks/concurrency_allowlist.json > "build/ci/policy/concurrency_allowlist-$CM_POLICY_T0_COMMIT.json"
+    - policy_rc=0
+    - >-
+      python3 tools/checks/check_concurrency_policy.py
+      --against "build/ci/policy/concurrency_allowlist-$CM_POLICY_T0_COMMIT.json"
+      --record build/ci/policy/policy-record.json || policy_rc=$?
+    - >-
+      python3 tools/extensions/collect_ci_evidence.py write-meta
+      --lane L7-policy
+      --out "$CI_PROJECT_DIR/build/ci/evidence-meta/L7-policy.json"
+      --exit-code "$policy_rc"
+      --started-at "$started_at"
+      --finished-at "$(date -u +%FT%TZ)"
+      --compiler "Python $(python3 -c 'import platform; print(platform.python_version())')"
+      --policy build/ci/policy/policy-record.json
     - python3 tools/checks/run_checks.py
     - python3 tools/checks/test_check_extension_scenarios.py
     - python3 tools/checks/test_check_concurrency_policy.py
@@ -96,6 +122,16 @@ lint:codebase-checks:
     - python3 tools/extensions/test_make_evidence.py
     - python3 tools/extensions/test_collect_ci_evidence.py
     - python3 tools/extensions/test_run_isolated_scenarios.py
+    # The policy record's checks, after every other check has reported.
+    - test "$policy_rc" -eq 0
+  # The policy record and the lane metadata are evidence inputs (plan section 4):
+  # kept as long as the other lanes' inputs.
+  artifacts:
+    when: always
+    expire_in: 6 months
+    paths:
+      - build/ci/policy/
+      - build/ci/evidence-meta/L7-policy.json
 
 # ---------------------------------------------------------------------------
 # Linux (Conan Center binaries where available; boost builds from source
@@ -329,18 +365,29 @@ build:linux:auth-off:
 # stateless 88.7% -> gate 84; ratchet up as the suites improve). A mode
 # that selects no tests is a hard failure (never a vacuous pass). Reports are
 # published even on gate failure.
+# One job per mode (parallel:matrix): `coverage:linux:gcc: [legacy]` and
+# `coverage:linux:gcc: [stateless]` each build the instrumented tree and gate
+# only their own mode (MCP_SDK_COVERAGE_MODES), so the two suites run on two
+# VMs at the same time instead of one after the other.
 # Runs with the image's stock GCC (not gcc-14): the `lcov` package pairs with
 # the matching `gcov`, and gcov must be the same release as the compiler
 # that wrote the .gcda files.
 coverage:linux:gcc:
   extends: .linux-base
   stage: build
-  # The suite under coverage instrumentation runs 3-4x slower on the 4 GB autoscaler
-  # VM than on an unconstrained host (measured: 12.75 min for one mode locally, ~40
-  # min per mode on the VM; pipeline 32773 ran both modes in 79 min with less
-  # contention). 90m killed the lane while it was still making progress; 150m covers
-  # the measured constrained-VM duration with headroom.
-  timeout: 150m
+  parallel:
+    matrix:
+      - COVERAGE_MODE: [legacy, stateless]
+  # Pipeline 33033 ran both modes in one job for 143 min, 65 % of it in lcov's
+  # capture: lcov 2.0 parsed gcov's JSON output with the pure-Perl JSON::PP on
+  # one core. lcov 2.0 picks JSON::XS when it is installed, but libjson-perl
+  # only recommends libjson-xs-perl and the install below skips recommends; it
+  # also captures on one process unless given --parallel. With
+  # libjson-xs-perl and `--parallel <CPUs>` (tools/coverage/mcp_coverage.py)
+  # one capture of the same .gcda data took 30 s instead of 514 s on 4 CPUs
+  # (ubuntu:24.04, lcov 2.0, byte-identical tracefile). 60m bounds one mode
+  # with headroom.
+  timeout: 60m
   # Coverage measures the library: a test-only push would skew the baseline,
   # so this lane runs on code/contract changes only.
   rules:
@@ -356,9 +403,21 @@ coverage:linux:gcc:
         - .gitlab-ci.yml
         - VERSION
       when: always
+  # Own caches per mode: the two matrix jobs never write the same cache, and
+  # the instrumented -O0 objects do not evict the other Linux lanes' ccache
+  # entries (CCACHE_MAXSIZE applies per cache).
+  cache:
+    - key:
+        files: [conanfile.py]
+        prefix: coverage-$COVERAGE_MODE
+      paths: [.conan]
+    - key:
+        files: [conanfile.py]
+        prefix: coverage-$COVERAGE_MODE
+      paths: [.ccache]
   before_script:
     - !reference [.linux-base, before_script]
-    - apt-get install -y -qq --no-install-recommends lcov
+    - apt-get install -y -qq --no-install-recommends lcov libjson-xs-perl
   script:
     - conan profile detect --force
     - >-
@@ -368,9 +427,11 @@ coverage:linux:gcc:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_COVERAGE_MODES="$COVERAGE_MODE"
     - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
     - cmake --build build/ci --target mcp-sdk-coverage-gate
   artifacts:
+    name: coverage-$COVERAGE_MODE
     when: always
     expire_in: 1 week
     paths:
@@ -923,6 +984,12 @@ diag:linux:child-exit-gdb:
 # XMLs, or reported any gating scenario in tests/extensions/registry/ as anything
 # other than "pass". The four DEV-2 upstream mcp==2.2.0 gaps (python-sdk#3776; two related to #3800)
 # are passed as explicit --known-gap IDs and must still have been executed.
+# Lane L7 comes from lint:codebase-checks (the policy record). Lanes L8 (soak) and
+# L9 (benchmark) run at milestone gates on the developer machine of the T0
+# baseline, not in pipelines (plan section 17, amendment D29 d): their scenarios
+# carry "lane_kind": "milestone", so this job verifies an L8 or L9 record only
+# when its lane metadata is present and otherwise prints a NOTICE (not run,
+# neither a pass nor a failure). The local recipe is in tests/extensions/README.md.
 # ---------------------------------------------------------------------------
 
 evidence:collect:
@@ -951,6 +1018,8 @@ evidence:collect:
         - .gitlab-ci.yml
         - VERSION
   needs:
+    - job: lint:codebase-checks
+      artifacts: true
     - job: build:linux:gcc-14
       artifacts: true
     - job: build:linux:gcc-14:debug
@@ -988,6 +1057,7 @@ evidence:collect:
       --expected-lane L5-conformance-official
       --expected-lane L6-sanitize-address
       --expected-lane L6-sanitize-thread
+      --expected-lane L7-policy
       --verify-l1-catch2-lane L6-sanitize-address
       --verify-l1-catch2-lane L6-sanitize-thread
       --require-catch2-lane L2-auth-off

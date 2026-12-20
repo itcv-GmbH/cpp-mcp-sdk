@@ -23,17 +23,17 @@ namespace
 // keys before the Catch2 session sees them; static initialization runs before main.
 struct StripBazelReportEnv
 {
- StripBazelReportEnv()
- {
- #if defined(_WIN32)
-   // The MSVC CRT drops a variable when putenv receives an empty value.
-   _putenv("BAZEL_TEST=");
-   _putenv("XML_OUTPUT_FILE=");
- #else
-   unsetenv("BAZEL_TEST");
-   unsetenv("XML_OUTPUT_FILE");
- #endif
- }
+  StripBazelReportEnv()
+  {
+#if defined(_WIN32)
+    // The MSVC CRT drops a variable when putenv receives an empty value.
+    _putenv("BAZEL_TEST=");
+    _putenv("XML_OUTPUT_FILE=");
+#else
+    unsetenv("BAZEL_TEST");
+    unsetenv("XML_OUTPUT_FILE");
+#endif
+  }
 };
 const StripBazelReportEnv kStripBazelReportEnv;
 }  // namespace
@@ -251,4 +251,40 @@ TEST_CASE("teardown matrix: one cell", "[.][cm-matrix-cell]")
   {
     FAIL_CHECK(failure);
   }
+}
+
+TEST_CASE("teardown matrix: no cell is left to do", "[concurrency][cm][cm-matrix][CM-P-702]")
+{
+  std::vector<CellTable> tables;
+  REQUIRE_NOTHROW(tables = cm_matrix::loadAllTables());
+
+  std::map<std::string, std::map<std::string, std::size_t>> counts;
+  std::size_t open = 0;
+  for (const CellTable &table : tables)
+  {
+    for (const TableEntry &entry : table.entries)
+    {
+      const std::optional<Cell> cell = cm_matrix::parseCellId(entry.id);
+      const std::string object = cell.has_value() ? cell->object : std::string("?");
+      ++counts[object][statusName(entry.status)];
+      if (entry.status == CellStatus::kPrefix || entry.status == CellStatus::kUnimplemented)
+      {
+        std::cout << "CM-MATRIX-OPEN " << entry.id << " " << statusName(entry.status) << ": " << (entry.observed.empty() ? entry.reason : entry.observed) << '\n';
+        ++open;
+      }
+    }
+  }
+
+  for (const auto &[object, byStatus] : counts)
+  {
+    std::cout << "CM-MATRIX-COUNT " << object;
+    for (const auto &[status, count] : byStatus)
+    {
+      std::cout << " " << status << "=" << count;
+    }
+    std::cout << '\n';
+  }
+
+  CHECK(counts.size() == cm_matrix::kObjects.size());
+  REQUIRE(open == 0U);
 }

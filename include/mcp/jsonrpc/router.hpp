@@ -60,6 +60,16 @@ struct RouterAccess;
  *   `stop()`, `stopOutboundRequests()`, `waitForActiveCallbacks()`, the destructor, or the call
  *   that produced the callback, such as `dispatchResponse()`. Completions then run on the calling
  *   thread too, whatever executor they are bound to.
+ * - `Runtime::shutdown()` ends every outbound request in flight, with or without a timeout,
+ *   with the error response "Runtime shut down before response was received.". Its future is
+ *   ready, and a `detail::Completion` of it has run, when `Runtime::shutdown()` returns; both
+ *   happen on the thread inside it. The shutdown does not run its response callback: it queues
+ *   it, and the callback runs once on the next thread named above; at the latest the destructor
+ *   runs it. When the shutdown lets go of the router's last reference (a function posted to the
+ *   runtime that never ran holds it, for example), the destructor, and with it the callback,
+ *   runs on the thread inside `Runtime::shutdown()`: keep a reference to the router past the
+ *   shutdown, or stop it first, to keep the callback off that thread. A request whose send was
+ *   still queued is not sent.
  * - A handler that runs on a handler thread or on a manual runtime and calls `stop()`,
  *   `stopOutboundRequests()` or `waitForActiveCallbacks()` runs the queued callbacks itself,
  *   nested in the handler.
@@ -113,12 +123,15 @@ public:
   auto sendRequest(const RequestContext &context, Request request, OutboundRequestOptions options = {}) -> std::future<Response>;
   auto sendRequest(const RequestContext &context, Request request, OutboundRequestOptions options, ResponseCallback callback) -> void;
   /// Sends @p request through the outbound sender on the handler executor. A request that is
-  /// refused completes @p completion before this call returns.
+  /// refused completes @p completion before this call returns. When the runtime shuts down while
+  /// the request is in flight, @p completion runs on the thread inside `Runtime::shutdown()`,
+  /// whatever executor it is bound to: it must not block and must not call application code; a
+  /// completion that hands its result to application code queues it (see `queueCallback()`).
   auto asyncSendRequest(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> void;
   /// Sends @p request like the future-returning `sendRequest()`: the outbound sender runs on the
   /// calling thread, inside this call (on `Runtime::manual()`: when the runtime is polled).
   /// @p completion receives the response; a request that is refused completes it before this call
-  /// returns.
+  /// returns. At a shutdown of the runtime @p completion runs as `asyncSendRequest()` says.
   auto sendRequestInline(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> void;
 
   auto sendNotification(const RequestContext &context, Notification notification) const -> void;

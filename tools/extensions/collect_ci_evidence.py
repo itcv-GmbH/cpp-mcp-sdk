@@ -4,11 +4,16 @@ Collect per-lane CI metadata and JUnit/conformance outputs into evidence records
 then verify that every required extension scenario passed.
 
 Two subcommands:
-  write-meta  Write one lane's metadata JSON right after its ctest run.
+  write-meta  Write one lane's metadata JSON right after its ctest run (or, for the
+              lanes whose results are not test cases, after the run that produced
+              their inputs: the policy record of L7, the soak of L8, the benchmark
+              records of L9).
   collect     Run make_evidence for every lane metadata file in a directory,
               write <out-dir>/<lane>-<commit>.json, and enforce the scenario
               evidence gate (with optional explicit known-gap IDs for recorded
-              upstream peer deviations).
+              upstream peer deviations). A lane that runs at milestone gates (L8,
+              L9) is verified when its metadata is present and reported as a
+              notice, not as a failure, when it is absent.
 """
 
 import argparse
@@ -42,6 +47,7 @@ from make_evidence import (  # noqa: E402
     EvidenceError,
     Result,
     build_record,
+    derive_results,
     detect_host,
     head_commit,
     known_titles,
@@ -55,6 +61,9 @@ from make_evidence import (  # noqa: E402
 
 CMAKE_COMPILER_ID_RE = re.compile(r'set\(CMAKE_CXX_COMPILER_ID\s+"([^"]+)"\)')
 CMAKE_COMPILER_VERSION_RE = re.compile(r'set\(CMAKE_CXX_COMPILER_VERSION\s+"([^"]+)"\)')
+CMAKE_SANITIZER_RE = re.compile(r"^MCP_SDK_SANITIZER:[A-Z]+=(.*)$", re.M)
+# Lane metadata fields that hold lists of repository-relative input paths.
+META_PATH_LISTS = ("ctest_junit", "catch2_junit", "conformance", "policy", "bench")
 
 
 # CTest entries whose runs never produce per-case Catch2 XML, so their case-bound
@@ -94,6 +103,16 @@ def detect_compiler(build_dir: Path) -> str:
     raise EvidenceError(f"{build_dir}: cannot detect compiler from CMakeCXXCompiler.cmake (pass --compiler)")
 
 
+def detect_sanitizer(build_dir: Path) -> Optional[str]:
+    """MCP_SDK_SANITIZER of a configured build directory, or None when it has none."""
+    try:
+        text = (build_dir / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    found = CMAKE_SANITIZER_RE.search(text)
+    return (found.group(1).strip() or None) if found else None
+
+
 def detect_os() -> str:
     """Return a concise OS label (PRETTY_NAME on Linux, platform.platform() elsewhere)."""
     os_release = Path("/etc/os-release")
@@ -126,9 +145,16 @@ def write_meta_file(
     ctest_junit: Sequence[str],
     catch2_junit: Sequence[str],
     conformance: Sequence[str],
+    policy: Sequence[str] = (),
+    bench: Sequence[str] = (),
+    bench_baseline: Optional[str] = None,
+    repeat: Optional[int] = None,
+    sanitizer: Optional[str] = None,
 ) -> dict:
     if LANE_RECORD_RE.match(lane) is None:
         raise EvidenceError(f"lane must look like L1 or L1-unit-linux, got {lane!r}")
+    if repeat is not None and repeat < 1:
+        raise EvidenceError(f"repeat must be a positive count, got {repeat}")
     payload = {
         "lane": lane,
         "compiler": compiler,
@@ -140,7 +166,15 @@ def write_meta_file(
         "ctest_junit": [_to_posix_path(p) for p in ctest_junit],
         "catch2_junit": [_to_posix_path(p) for p in catch2_junit],
         "conformance": [_to_posix_path(p) for p in conformance],
+        "policy": [_to_posix_path(p) for p in policy],
+        "bench": [_to_posix_path(p) for p in bench],
     }
+    if bench_baseline is not None:
+        payload["bench_baseline"] = _to_posix_path(bench_baseline)
+    if repeat is not None:
+        payload["repeat"] = repeat
+    if sanitizer:
+        payload["sanitizer"] = sanitizer
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return payload
@@ -170,10 +204,16 @@ def load_meta_files(meta_dir: Path) -> Dict[str, dict]:
         peers = data.get("peer_versions", {})
         if not isinstance(peers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in peers.items()):
             raise EvidenceError(f"{path}: peer_versions must be an object of strings")
-        for list_field in ("ctest_junit", "catch2_junit", "conformance"):
+        for list_field in META_PATH_LISTS:
             entries = data.get(list_field, [])
             if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
                 raise EvidenceError(f"{path}: {list_field} must be an array of path strings")
+        for text_field in ("bench_baseline", "sanitizer"):
+            if text_field in data and (not isinstance(data[text_field], str) or not data[text_field]):
+                raise EvidenceError(f"{path}: {text_field} must be a non-empty string")
+        repeat = data.get("repeat")
+        if repeat is not None and (not isinstance(repeat, int) or isinstance(repeat, bool) or repeat < 1):
+            raise EvidenceError(f"{path}: repeat must be a positive integer")
         metas[lane] = data
     if not metas:
         raise EvidenceError(f"{meta_dir}: no lane metadata JSON files found")
@@ -263,6 +303,17 @@ def collect_and_verify(
             catch2.setdefault(scenario.test, []).append((scenario.case, entry))
         loaded_ctest[lane] = ctest
         loaded_catch2[lane] = catch2
+        bench_baseline = meta.get("bench_baseline")
+        derived, reasons = derive_results(
+            scenarios,
+            policy=[_resolve_input_path(root, p) for p in meta.get("policy", [])],
+            bench=[_resolve_input_path(root, p) for p in meta.get("bench", [])],
+            bench_baseline=_resolve_input_path(root, bench_baseline) if bench_baseline is not None else None,
+            repeat=meta.get("repeat"),
+            sanitizer=meta.get("sanitizer"),
+            ctest_paths=ctest_paths,
+        )
+        problems.extend(f"lane {lane}: {reason}" for reason in reasons)
 
         record = build_record(
             scenarios=scenarios,
@@ -279,6 +330,7 @@ def collect_and_verify(
             catch2=catch2,
             conformance=conformance,
             titles=titles,
+            derived=derived,
         )
         out_path = out_dir / f"{lane}-{commit}.json"
         write_once(out_path, record)
@@ -292,8 +344,9 @@ def collect_and_verify(
         if metas[lane]["exit_code"] != 0:
             problems.append(f"lane {lane}: exit_code is {metas[lane]['exit_code']} (expected 0)")
 
-    # Delegate full registry + record checking to check_extension_scenarios.
-    gate_problems = run_scenario_gate(root, out_dir, commit)
+    # Delegate full registry + record checking to check_extension_scenarios; a milestone lane
+    # without a record comes back as a notice.
+    gate_problems = run_scenario_gate(root, out_dir, commit, notices=notices)
     for problem in gate_problems:
         if not _problem_is_allowed_gap(problem, gap_set, commit):
             problems.append(problem)
@@ -374,6 +427,7 @@ def _cmd_write_meta(args: argparse.Namespace) -> int:
             raise EvidenceError("pass either --compiler or --build-dir")
         compiler = detect_compiler(args.build_dir)
     os_name = args.os_name or detect_os()
+    sanitizer = args.sanitizer or (detect_sanitizer(args.build_dir) if args.build_dir else None)
     write_meta_file(
         out=args.out,
         lane=args.lane,
@@ -386,6 +440,11 @@ def _cmd_write_meta(args: argparse.Namespace) -> int:
         ctest_junit=args.ctest_junit,
         catch2_junit=args.catch2_junit,
         conformance=args.conformance,
+        policy=args.policy,
+        bench=args.bench,
+        bench_baseline=args.bench_baseline,
+        repeat=args.repeat,
+        sanitizer=sanitizer,
     )
     print(f"wrote lane metadata {args.out} ({args.lane}, exit_code={args.exit_code}, compiler={compiler})")
     return 0
@@ -436,6 +495,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     wm.add_argument("--ctest-junit", action="append", default=[], help="repo-relative path to ctest JUnit XML")
     wm.add_argument("--catch2-junit", action="append", default=[], help="repo-relative path to Catch2 JUnit dir/file")
     wm.add_argument("--conformance", action="append", default=[], help="repo-relative path to conformance results")
+    wm.add_argument("--policy", action="append", default=[], help="repo-relative path to a check_concurrency_policy.py --record record (L7)")
+    wm.add_argument("--bench", action="append", default=[], help="repo-relative path to a mcp_sdk_bench_roundtrip --out record (L9)")
+    wm.add_argument("--bench-baseline", help="path to the baseline record the --bench records are compared with (L9)")
+    wm.add_argument("--repeat", type=int, help="N of the lane's ctest --repeat until-fail:N (L8)")
+    wm.add_argument("--sanitizer", help="MCP_SDK_SANITIZER of the build (default: read from --build-dir)")
 
     col = subparsers.add_parser("collect", help="Generate and verify evidence records from lane metadata.")
     col.add_argument("--meta-dir", required=True, type=Path, help="directory containing lane metadata JSON files")

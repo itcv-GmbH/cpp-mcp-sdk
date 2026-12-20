@@ -21,8 +21,8 @@ namespace mcp::server
  * the task id, status message, TTL and poll interval, in-task client input
  * and the cancellation signal (io.modelcontextprotocol/tasks, 2026-07-28).
  *
- * The work runs on a server worker thread after the `CreateTaskResult` was
- * sent. An inline context (no task: the request could not be answered with
+ * The work runs on the handler executor of the server's runtime after the
+ * `CreateTaskResult` was sent. An inline context (no task: the request could not be answered with
  * a task) has an empty taskId(); its setters return false, requestInput()
  * returns std::nullopt and it is never cancelled.
  *

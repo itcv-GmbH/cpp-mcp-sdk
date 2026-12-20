@@ -12,10 +12,8 @@
 
 #include "auth/bounded_exchange.hpp"
 
-#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/strand.hpp>
 #include <boost/beast/core/error.hpp>
 #include <boost/system/error_code.hpp>
 #include <boost/system/system_error.hpp>
@@ -209,17 +207,15 @@ auto resolveHost(std::string_view host, const HostResolution &how) -> std::vecto
     throw BoundedOperationError(BoundedFailure::kStopped, "the name resolution was stopped");
   }
 
-  // Only an executor is kept while the call waits: a shutdown answers it, whoever holds the runtime.
+  // Nothing of the runtime is kept while the call waits: a shutdown answers it, whoever holds the runtime.
   const auto answer = std::make_shared<Answer<Addresses>>();
-  boost::asio::any_io_executor stopDelivery;
   bool handedOver = false;
-  if (const std::shared_ptr<runtime::Runtime> runtime = how.runtime != nullptr ? how.runtime : runtime::Runtime::shared(); runtime != nullptr)
   {
+    const std::shared_ptr<runtime::Runtime> runtime = how.runtime != nullptr ? how.runtime : runtime::Runtime::shared();
     // Every copy of the callable shares the job: it answers "dropped" only once the last copy
     // is gone without having run it.
     const auto job = std::make_shared<LookupJob>(answer, std::string(host), how.lookup);
     handedOver = runtime::RuntimeIoAccess::postLookup(*runtime, [job]() -> void { (*job)(); });
-    stopDelivery = runtime->ioExecutor();
   }
   if (!handedOver)
   {
@@ -230,8 +226,9 @@ auto resolveHost(std::string_view host, const HostResolution &how) -> std::vecto
   mcp::detail::CancelRegistration onStop;
   if (how.stop.canBeCancelled())
   {
-    onStop = how.stop.subscribe(boost::asio::make_strand(stopDelivery),
-                                [answer]() -> void { static_cast<void>(answer->offer(failure(BoundedFailure::kStopped, "the name resolution was stopped"))); });
+    // Made before the registration: the stop, which runs on the thread that cancels, only offers it.
+    const std::exception_ptr stopped = failure(BoundedFailure::kStopped, "the name resolution was stopped");
+    onStop = how.stop.subscribeInline([answer, stopped]() -> void { static_cast<void>(answer->offer(stopped)); });
   }
 
   Answer<Addresses>::Outcome outcome = answer->take(deadline, failure(BoundedFailure::kTimedOut, "the name resolution timed out"));
@@ -262,14 +259,8 @@ auto exchangeHttp(transport::http::HttpClientOptions options, transport::http::S
 
   const auto abort = std::make_shared<transport::http::RequestCancellation>();
   request.cancellation = abort;
-  mcp::detail::CancelRegistration onStop;
-  if (stop.canBeCancelled())
-  {
-    if (const std::shared_ptr<runtime::Runtime> runtime = options.runtime != nullptr ? options.runtime : runtime::Runtime::shared(); runtime != nullptr)
-    {
-      onStop = stop.subscribe(boost::asio::make_strand(runtime->ioExecutor()), [abort]() -> void { abort->cancel(); });
-    }
-  }
+  // Runs on the thread that cancels: the abort posts to the context that this thread runs below.
+  const mcp::detail::CancelRegistration onStop = stop.subscribeInline([abort]() -> void { abort->cancel(); });
 
   try
   {
@@ -279,7 +270,7 @@ auto exchangeHttp(transport::http::HttpClientOptions options, transport::http::S
   }
   catch (const boost::system::system_error &error)
   {
-    // The deadline ended the exchange, also when a stop came that was not delivered before it.
+    // The deadline ended the exchange, also when the stop came after it.
     if (error.code() == boost::beast::error::timeout)
     {
       throw BoundedOperationError(BoundedFailure::kTimedOut, "the HTTP exchange timed out");

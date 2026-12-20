@@ -19,7 +19,7 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 OTHER_COMMIT = "fedcba9876543210fedcba9876543210fedcba98"
 
 
-def scenario(scenario_id, rows, lane="L1", test="mcp_sdk_test_ext_tasks", case=None, state=None, not_applicable=None):
+def scenario(scenario_id, rows, lane="L1", test="mcp_sdk_test_ext_tasks", case=None, state=None, not_applicable=None, lane_kind=None):
     polarity = "positive" if "-P-" in scenario_id else "negative"
     entry = {"id": scenario_id, "polarity": polarity, "rows": rows, "lane": lane, "test": test}
     if lane in ("L1", "L2"):
@@ -30,6 +30,8 @@ def scenario(scenario_id, rows, lane="L1", test="mcp_sdk_test_ext_tasks", case=N
         entry["state"] = state
     if not_applicable is not None:
         entry["not_applicable"] = not_applicable
+    if lane_kind is not None:
+        entry["lane_kind"] = lane_kind
     return entry
 
 
@@ -81,8 +83,8 @@ class TempRepo:
         }
         self.write(f"evidence/{name}.json", json.dumps(record))
 
-    def problems(self, evidence=False, commit=COMMIT, require_prefix=False):
-        return run(self.root, self.root / "evidence" if evidence else None, commit if evidence else None, require_prefix)
+    def problems(self, evidence=False, commit=COMMIT, require_prefix=False, notices=None):
+        return run(self.root, self.root / "evidence" if evidence else None, commit if evidence else None, require_prefix, notices)
 
 
 class GateTestBase(unittest.TestCase):
@@ -413,7 +415,9 @@ class CommandLineTests(GateTestBase):
 
 class StateShapeTests(GateTestBase):
     def test_lanes_l8_and_l9_are_accepted(self):
-        self.repo.write_registry("TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L8"), scenario("TSK-N-001", ["TSK-01"], lane="L9")])
+        self.repo.write_registry(
+            "TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L8", lane_kind="milestone"), scenario("TSK-N-001", ["TSK-01"], lane="L9", lane_kind="milestone")]
+        )
         self.assertEqual(self.repo.problems(), [])
 
     def test_lanes_outside_l1_to_l9_are_malformed(self):
@@ -466,6 +470,77 @@ class StateShapeTests(GateTestBase):
             self.repo.problems(),
             ["TSK-P-001: tag [TSK-P-001] is in tests (tests/ext_tasks_test.cpp:3); remove state planned once the test exists"],
         )
+
+
+class MilestoneLaneTests(GateTestBase):
+    """Lanes L8 and L9 run at milestone gates: verified when a record of the lane exists, a notice when not."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo.write_rows([("TSK-01", True, "both"), ("TSK-02", True, "both")])
+        self.repo.write_registry("TSK", [scenario("TSK-P-001", ["TSK-01"]), scenario("TSK-N-001", ["TSK-01"])])
+        self.repo.write_cases([("case TSK-P-001", "[TSK-P-001]"), ("case TSK-N-001", "[TSK-N-001]")])
+        self.repo.write_registry(
+            "TSK",
+            [
+                scenario("TSK-P-901", ["TSK-02"], lane="L9", test="bench:within-threshold", lane_kind="milestone"),
+                scenario("TSK-N-902", ["TSK-02"], lane="L9", test="bench:no-failure", lane_kind="milestone"),
+            ],
+            name="tsk_l9",
+        )
+        self.repo.write_evidence("l1", COMMIT, "L1-unit-linux", [("TSK-P-001", "pass"), ("TSK-N-001", "pass")])
+
+    def test_an_absent_milestone_lane_is_a_notice_not_a_problem(self):
+        notices = []
+        self.assertEqual(self.repo.problems(evidence=True, notices=notices), [])
+        self.assertEqual(
+            notices,
+            [f"lane L9 runs at milestone gates and has no record for commit {COMMIT}: TSK-N-902, TSK-P-901 not verified (not run, neither a pass nor a failure)"],
+        )
+
+    def test_a_present_milestone_lane_that_passes_passes_without_notice(self):
+        self.repo.write_evidence("l9", COMMIT, "L9-bench-macos", [("TSK-P-901", "pass"), ("TSK-N-902", "pass")])
+        notices = []
+        self.assertEqual(self.repo.problems(evidence=True, notices=notices), [])
+        self.assertEqual(notices, [])
+
+    def test_a_present_milestone_lane_that_fails_fails(self):
+        self.repo.write_evidence("l9", COMMIT, "L9-bench-macos", [("TSK-P-901", "fail"), ("TSK-N-902", "pass")])
+        notices = []
+        problems = self.repo.problems(evidence=True, notices=notices)
+        self.assertProblem(f"TSK-P-901 result is 'fail' for commit {COMMIT}", problems)
+        self.assertProblem(f"TSK-P-901: no pass result in the evidence for commit {COMMIT}", problems)
+        self.assertEqual(notices, [])
+
+    def test_a_present_milestone_lane_without_the_scenario_fails(self):
+        self.repo.write_evidence("l9", COMMIT, "L9-bench-macos", [("TSK-N-902", "pass")])
+        self.assertEqual(self.repo.problems(evidence=True), [f"TSK-P-901: no pass result in the evidence for commit {COMMIT}"])
+
+    def test_a_per_push_scenario_without_a_record_still_fails(self):
+        self.repo.write_evidence("l1", COMMIT, "L1-unit-linux", [("TSK-P-001", "pass")])
+        self.assertEqual(self.repo.problems(evidence=True), [f"TSK-N-001: no pass result in the evidence for commit {COMMIT}"])
+
+    def test_command_line_prints_the_notice_and_passes(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["--root", str(self.repo.root), "--evidence", str(self.repo.root / "evidence"), "--commit", COMMIT])
+        self.assertEqual(code, 0)
+        lines = out.getvalue().splitlines()
+        self.assertTrue(lines[0].startswith("NOTICE: lane L9 runs at milestone gates"), lines)
+        self.assertEqual(lines[-1], "OK: extension scenario registry is consistent with tests and evidence")
+
+    def test_lane_kind_shape(self):
+        cases = [
+            (scenario("TSK-P-801", ["TSK-02"], lane="L8", test="soak:concurrency"), 'TSK-P-801 is on lane L8, which runs at milestone gates: it needs "lane_kind": "milestone"'),
+            (scenario("TSK-P-802", ["TSK-02"], lane="L8", test="soak:concurrency", lane_kind="nightly"), "TSK-P-802 has unknown lane_kind 'nightly'"),
+            (scenario("TSK-P-803", ["TSK-02"], lane="L7", test="policy:x", lane_kind="milestone"), "TSK-P-803 has lane_kind 'milestone' but lane L7; only L8 and L9 run at milestone gates"),
+        ]
+        for entry, fragment in cases:
+            with self.subTest(fragment=fragment):
+                self.repo.write_registry("TSK", [entry], name="tsk_shape")
+                self.assertProblem(fragment, self.repo.problems())
+        self.repo.write_registry("TSK", [planned("TSK-P-804", ["TSK-02"], lane="L8")], name="tsk_shape")
+        self.assertEqual(self.repo.problems(), [])
 
 
 class PrefixBindingTests(GateTestBase):

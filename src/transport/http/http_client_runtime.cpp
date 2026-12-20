@@ -40,6 +40,7 @@
 #include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/sse_stream_channel.hpp"
 #include "mcp/transport/http/sse_stream_source.hpp"
+#include "runtime/runtime_io_access.hpp"
 #include "transport/http/http_client_runtime_access.hpp"
 #include "transport/http/runtime_internal.hpp"
 #include "transport/http/waiting_caller.hpp"
@@ -234,7 +235,10 @@ using Strand = asio::strand<asio::any_io_executor>;
 /// Where the application's resolver and address policy run for one exchange.
 using UserCodeRunner = std::function<void(std::function<void()>)>;
 
-/// What the exchanges of one HttpClientRuntime share. Not changed after construction.
+/// What the exchanges of one HttpClientRuntime share. Not changed after construction. Holds no
+/// runtime (`options.runtime` is unset): an exchange that a shutdown leaves in its runtime's
+/// stopped I/O context then ends with that context once the runtime is destroyed, instead of
+/// keeping the runtime, and so itself, alive.
 struct ClientConfig
 {
   HttpClientOptions options;
@@ -1299,6 +1303,7 @@ private:
 struct HttpClientRuntime::Impl
 {
   explicit Impl(HttpClientOptions options)
+    : runtime_(std::move(options.runtime))
   {
     auto config = std::make_shared<ClientConfig>();
     config->endpoint = parseEndpointUrl(options.endpointUrl);
@@ -1317,13 +1322,14 @@ struct HttpClientRuntime::Impl
     config_ = std::move(config);
   }
 
-  /// The runtime of the exchanges that need one: the application's, else the shared one.
+  /// The runtime of the exchanges that need one: the application's, else the shared one. A
+  /// runtime shut down (the shared one too, once the process exits) runs no exchange.
   [[nodiscard]] auto runtimeOfExchanges() const -> std::shared_ptr<runtime::Runtime>
   {
-    std::shared_ptr<runtime::Runtime> chosen = config_->options.runtime != nullptr ? config_->options.runtime : runtime::Runtime::shared();
-    if (chosen == nullptr)
+    std::shared_ptr<runtime::Runtime> chosen = runtime_ != nullptr ? runtime_ : runtime::Runtime::shared();
+    if (chosen->isShutdown())
     {
-      throw std::runtime_error("The shared runtime of the process has ended.");
+      throw std::runtime_error("The runtime of the HTTP exchanges is shut down.");
     }
     return chosen;
   }
@@ -1425,6 +1431,11 @@ struct HttpClientRuntime::Impl
   {
     const std::shared_ptr<runtime::Runtime> exchangeRuntime = runtimeOfExchanges();
     const auto caller = std::make_shared<detail::WaitingCaller<ResponseCompletion::Result>>();
+    // A shutdown of the runtime leaves the exchange to threads that no longer run it: it ends
+    // the wait instead, at once if it came after runtimeOfExchanges() looked.
+    const ::mcp::detail::CancelRegistration onShutdown =
+      runtime::RuntimeIoAccess::shutdownToken(*exchangeRuntime)
+        .subscribeInline([caller]() -> void { caller->finish(ResponseCompletion::Error::stopped("The runtime of the HTTP exchange shut down.")); });
     startExchange(request,
                   ResponseCompletion(asio::any_io_executor {}, [caller](ResponseCompletion::Result result) -> void { caller->finish(std::move(result)); }),
                   exchangeRuntime->ioExecutor(),
@@ -1432,6 +1443,8 @@ struct HttpClientRuntime::Impl
     return caller->wait();
   }
 
+  /// `HttpClientOptions::runtime`; null for the shared runtime.
+  std::shared_ptr<runtime::Runtime> runtime_;
   std::shared_ptr<const ClientConfig> config_;
   std::shared_ptr<ExchangeRegistry> registry_ = std::make_shared<ExchangeRegistry>();
 };

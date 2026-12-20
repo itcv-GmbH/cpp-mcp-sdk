@@ -13,13 +13,28 @@ namespace mcp::server
 class StdioServerRunner;
 class StreamableHttpServerRunner;
 
+/**
+ * @brief Serves the servers of one ServerFactory over stdio, Streamable HTTP or both.
+ *
+ * @section Thread Safety
+ *
+ * @par Thread-Safety Classification: Thread-safe
+ *
+ * start() starts the enabled halves: the HTTP half in the background, then the stdio half in
+ * the foreground, and returns when the stdio half ends (at once when only HTTP is enabled).
+ * runStdio() runs the stdio half alone. When the stdio half ends, the HTTP half is stopped.
+ * stop() may be called from any thread: it stops the stdio half as StdioServerRunner::stop()
+ * does and then the HTTP half; it does not wait for start() or runStdio() to return. The
+ * destructor stops both halves and waits at most one and a half seconds for a start() that
+ * runs on another thread; the destructors of the halves then wait as theirs describe.
+ */
 class MCP_SDK_EXPORT CombinedServerRunner final
 {
 public:
   /// Builds both halves over ONE @p serverFactory: the two halves never build servers
-  /// concurrently (the factory invocation is serialized, G-72). A user factory must not
-  /// call back into the CombinedServerRunner API - the serialization lock is not
-  /// recursive. A blocking factory delays the other half's start for its duration -
+  /// concurrently (the factory invocation is serialized under a lock of the runner). A user
+  /// factory must not call back into the CombinedServerRunner API - the serialization lock is
+  /// not recursive. A blocking factory delays the other half's start for its duration -
   /// inherent to serializing the two halves' builds.
   CombinedServerRunner(ServerFactory serverFactory, CombinedServerRunnerOptions options);
 

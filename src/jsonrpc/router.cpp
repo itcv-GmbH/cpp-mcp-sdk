@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +32,7 @@
 #include "mcp/detail/async_scope.hpp"
 #include "mcp/detail/cancel_source.hpp"
 #include "mcp/detail/completion.hpp"
+#include "mcp/jsonrpc/detail/router_sync_hook.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/message.hpp"
 #include "mcp/jsonrpc/notification.hpp"
@@ -342,6 +344,43 @@ static auto invokeSenderSafely(const std::shared_ptr<const OutboundMessageSender
   }
 }
 
+/// The hook setRouterSyncHook() installed. Never destroyed: a router may run while the process
+/// exits.
+struct RouterSyncHookSlot
+{
+  std::atomic<bool> installed {false};
+  /// Read and written with std::atomic_load() and std::atomic_store().
+  std::shared_ptr<const std::function<void(RouterSyncPoint, const Request &)>> hook;
+};
+
+static auto routerSyncHookSlot() -> RouterSyncHookSlot &
+{
+  static RouterSyncHookSlot *const slot = std::make_unique<RouterSyncHookSlot>().release();
+  return *slot;
+}
+
+/// Runs the hook setRouterSyncHook() installed, if any; what it throws goes to @p errorReporter.
+static auto runRouterSyncHook(RouterSyncPoint point, const Request &request, const ErrorReporter &errorReporter) noexcept -> void
+{
+  const RouterSyncHookSlot &slot = routerSyncHookSlot();
+  if (!slot.installed.load(std::memory_order_acquire))
+  {
+    return;
+  }
+  try
+  {
+    const std::shared_ptr<const std::function<void(RouterSyncPoint, const Request &)>> hook = std::atomic_load(&slot.hook);
+    if (hook != nullptr && *hook)
+    {
+      (*hook)(point, request);
+    }
+  }
+  catch (...)
+  {
+    reportCurrentException(errorReporter, "Router (sync hook)");
+  }
+}
+
 }  // namespace detail
 
 /// Protocol core shared by a `Router` handle and the work it has scheduled.
@@ -362,6 +401,13 @@ static auto invokeSenderSafely(const std::shared_ptr<const OutboundMessageSender
 ///   waits in quiesce() drains it; once the executor has stopped, so does the thread that queues
 ///   the next callback.
 /// - A request that is refused completes inside the call that made it.
+/// - A shutdown of the runtime ends every outbound request in flight (failOnRuntimeShutdown()),
+///   on the thread inside Runtime::shutdown(). Nothing else would: no response, timeout or send
+///   runs any more. That thread completes futures and the completions of the SDK, but runs no user
+///   callback: enqueueCallback() leaves the queue to the next thread that drains it (stop(),
+///   waitForActiveCallbacks(), whenIdle(), the destructor, the next caller that queues a callback).
+///   Nor does it run what waits for the core to go idle (whenIdle()): it hands its hold of
+///   `activity_` to that same next thread (leaveToNextDrain()).
 /// - Work posted to an executor owns no user object: it carries weak references and reads its
 ///   state under `mutex_`, so work that never runs holds nothing back. A `Responder` refers to the
 ///   core weakly too. The one exception is the work that parks a blocking thread on a legacy
@@ -428,8 +474,9 @@ private:
     bool taskAugmented = false;
     bool cancelled = false;
     bool removed = false;
-    /// True while runInboundHandler() is invoking this entry's handler, on either dispatch
-    /// path. sweepInbound() leaves such an entry alone: the handler answers it.
+    /// True from the step in which a thread takes the request to run its handler (the start
+    /// taken in startInbound(), or the admission of the inline path) until the handler returned,
+    /// on either dispatch path. sweepInbound() leaves such an entry alone: the handler answers it.
     bool handlerRunning = false;
     std::optional<RequestId> progressToken;
     std::optional<double> lastEmittedProgress;
@@ -463,6 +510,7 @@ private:
 
   static constexpr std::chrono::milliseconds kQuiesceSlice {1};
   static constexpr const char *kDefaultOutboundStopReason = "Router stopped before response was received.";
+  static constexpr const char *kRuntimeShutdownReason = "Runtime shut down before response was received.";
   static constexpr const char *kDefaultInboundStopReason = "Router stopped before request handler started.";
   static constexpr const char *kInboundShutdownReason = "Router shutdown before request handler completed.";
 
@@ -848,7 +896,11 @@ public:
       ResponseCompletion completion = makePromiseCompletion(responsePromise, requestId, "Router shutdown before response was received.");
       if (!runtime_->isManual() && isRuntimeGone())
       {
-        // The dropped completion answers with the shutdown message above.
+        if (runtime_->isShutdown())
+        {
+          static_cast<void>(completeWith(completion, detail::makeInternalErrorResponse(requestId, kRuntimeShutdownReason)));
+        }
+        // Otherwise the dropped completion answers with the message above.
         return responseFuture;
       }
       sendRequestInline(context, std::move(request), std::move(options), std::move(completion));
@@ -885,7 +937,7 @@ public:
     {
       if (isRuntimeGone())
       {
-        admission.rejection = detail::makeInternalErrorResponse(requestId, kDefaultOutboundStopReason);
+        admission.rejection = detail::makeInternalErrorResponse(requestId, runtimeGoneReason());
       }
       else
       {
@@ -940,7 +992,7 @@ public:
     {
       if (isRuntimeGone())
       {
-        admission.rejection = detail::makeInternalErrorResponse(requestId, kDefaultOutboundStopReason);
+        admission.rejection = detail::makeInternalErrorResponse(requestId, runtimeGoneReason());
       }
       else
       {
@@ -1099,9 +1151,21 @@ public:
 
   /// Runs @p callback once no thread runs work of this core and no queued run of callbacks_ is
   /// left (see activity_). When no thread of the handler executor will come for a queued run, the
-  /// queue is drained here first, as quiesce() does.
+  /// queue is drained here first, as quiesce() does. The thread inside the runtime's shutdown runs
+  /// neither the queue nor @p callback: a hold taken across the registration goes to the next
+  /// thread that drains the queue, which runs @p callback once nothing else holds the core.
   auto whenIdle(std::function<void()> callback) -> void
   {
+    if (runtime::RuntimeIoAccess::runningInShutdown(*runtime_))
+    {
+      std::optional<Activity::Lease> hold = activity_.tryAcquire();
+      activity_.onIdle(std::move(callback));
+      if (hold.has_value())
+      {
+        leaveToNextDrain(std::move(*hold));
+      }
+      return;
+    }
     if (isHandlerExecutorUnavailable())
     {
       runCallbacks();
@@ -1228,6 +1292,9 @@ private:
 
   /// True when nothing can be scheduled any more: neither a handler nor a timeout would ever run.
   [[nodiscard]] auto isRuntimeGone() const noexcept -> bool { return runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_); }
+
+  /// Why a request is refused when isRuntimeGone().
+  [[nodiscard]] auto runtimeGoneReason() const noexcept -> const char * { return runtime_->isShutdown() ? kRuntimeShutdownReason : kDefaultOutboundStopReason; }
 
   [[nodiscard]] auto isHandlerExecutorUnavailable() const noexcept -> bool { return runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_); }
 
@@ -1360,7 +1427,12 @@ private:
 
     if (isHandlerExecutorUnavailable())
     {
-      runCallbacks();
+      // The thread inside the runtime's shutdown runs no user code: the next thread that drains
+      // the queue runs this callback, and the lease taken above waits for it.
+      if (!runtime::RuntimeIoAccess::runningInShutdown(*runtime_))
+      {
+        runCallbacks();
+      }
       return;
     }
     if (!needsRun)
@@ -1384,6 +1456,26 @@ private:
     }
   }
 
+  /// Leaves @p hold, a hold of activity_ taken on the thread inside the runtime's shutdown, to the
+  /// next thread that drains the queue (see the class comment): that thread lets go of it, and if
+  /// it is the last hold, runs there what whenIdle() registered. When a run of the queue is active
+  /// or pending, its own hold outlives this one (a pending lease is taken only by runCallbacks()
+  /// under mutex_; an active run holds the core until it has cleared callbackRunActive_ under
+  /// mutex_), so this one goes at once without being the last: the run's thread lets go of the
+  /// last. A callback of that run that waits for the router (stop()) therefore does not wait for
+  /// this hold, which only a later run could let go of.
+  auto leaveToNextDrain(Activity::Lease hold) noexcept -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    if (!callbackRunActive_ && !callbackRunLease_.has_value())
+    {
+      // runCallbacks() takes it as the lease of the next run.
+      callbackRunLease_ = std::move(hold);
+      return;
+    }
+    hold.release();
+  }
+
   /// Drains `callbacks_` on this thread unless another run is active. A callback that reaches this
   /// function again returns at once; its outer run picks up what it queued.
   auto runCallbacks() noexcept -> void
@@ -1402,13 +1494,18 @@ private:
       {
         return;
       }
+      // The run holds the core from the moment it is marked active (see leaveToNextDrain()).
+      if (!lease.has_value())
+      {
+        lease = activity_.tryAcquire();
+      }
       callbackRunActive_ = true;
     }
 
     // No conditional expression over std::optional<Invocation>: Invocation is stack-pinned
     // (copy and move deleted), and MSVC materializes the conditional expression's result
-    // through the deleted copy constructor. Each branch direct-initializes the frame instead
-    // (guaranteed copy elision); the frame marks this thread active for the drain's duration.
+    // through the deleted copy constructor. The frame is direct-initialized instead
+    // (guaranteed copy elision); it marks this thread active for the drain's duration.
     if (lease.has_value())
     {
       const std::optional<Activity::Invocation> frame = Activity::adopt(std::move(*lease));
@@ -1416,8 +1513,6 @@ private:
       drainQueuedCallbacks();
       return;
     }
-    const std::optional<Activity::Invocation> frame = activity_.tryEnter();
-    static_cast<void>(frame);
     drainQueuedCallbacks();
   }
 
@@ -1466,6 +1561,9 @@ private:
   /// otherwise it stays with the caller, who completes it with the returned rejection.
   auto admitOutbound(const RequestContext &context, Request request, OutboundRequestOptions options, ResponseCompletion &completion) -> OutboundAdmission
   {
+    // Before mutex_: on a runtime shut down already, the watch runs its callback at once.
+    watchRuntimeShutdown();
+
     OutboundAdmission admission;
     const bool stateless = detail::isStatelessRequestContext(context);
     const SharedProgressCallback progressCallback = options.onProgress ? std::make_shared<const ProgressCallback>(std::move(options.onProgress)) : nullptr;
@@ -1482,6 +1580,13 @@ private:
     if (outboundStopped_ || closed_)
     {
       admission.rejection = detail::makeInternalErrorResponse(requestId, outboundStopReason_);
+      return admission;
+    }
+    // Checked under mutex_, after the watch exists: a request admitted before the shutdown
+    // flag is set is in the map that failOnRuntimeShutdown() takes once it is set.
+    if (runtime_->isShutdown())
+    {
+      admission.rejection = detail::makeInternalErrorResponse(requestId, kRuntimeShutdownReason);
       return admission;
     }
     if (inFlightRequests_.size() >= maxConcurrentInFlightRequests_)
@@ -1751,6 +1856,73 @@ private:
     failOutbound(stopped, effectiveReason);
   }
 
+  /// Subscribes failOnRuntimeShutdown() to the runtime's shutdown, once, with the first outbound
+  /// request: a router that sends none (most server sessions) holds no subscription.
+  auto watchRuntimeShutdown() -> void { std::call_once(runtimeShutdownWatchOnce_, &Core::subscribeToRuntimeShutdown, this); }
+
+  /// What watchRuntimeShutdown() runs once. The subscription refers to the core weakly.
+  auto subscribeToRuntimeShutdown() -> void
+  {
+    runtimeShutdownWatch_ = runtime::RuntimeIoAccess::shutdownToken(*runtime_).subscribeInline(
+      [weakSelf = weak_from_this()]() -> void
+      {
+        if (const auto self = weakSelf.lock())
+        {
+          self->failOnRuntimeShutdown();
+        }
+      });
+  }
+
+  /// Ends every outbound request in flight: once the runtime is shut down, no response, timeout
+  /// or queued send of it runs any more. Runs on the thread inside Runtime::shutdown() (see the
+  /// class comment); a concurrent response, timeout or stop that took a request first ends it.
+  ///
+  /// What runs on that thread, per kind of completion (completeWith() delivers inline once the
+  /// runtime is shut down, whatever executor a completion is bound to):
+  /// - the promise of sendRequest()'s future is set;
+  /// - a ResponseCallback is only queued (sendRequestCallback() -> enqueueCallback()), and runs on
+  ///   the next thread that drains the queue;
+  /// - a detail::Completion of asyncSendRequest()/sendRequestInline() runs here. The SDK's own
+  ///   (the request, server/discover and subscriptions/listen completions of Client::Core) set
+  ///   promises, update state under their own locks, and queue what reaches the application in
+  ///   this router's callback queue; none of them waits.
+  ///
+  /// A router with no request in flight is left alone: none is admitted any more (admitOutbound()
+  /// reads the shutdown flag under mutex_), so it takes no frame. The frame of one that has some is
+  /// not let go of here but handed to the next thread that drains the queue (leaveToNextDrain()):
+  /// what waits for the router to go idle (whenIdle()) does not run on this thread.
+  auto failOnRuntimeShutdown() noexcept -> void
+  {
+    try
+    {
+      {
+        const std::scoped_lock lock(mutex_);
+        if (inFlightRequests_.empty())
+        {
+          return;
+        }
+      }
+      // Held while delivering, like stopOutbound(): a concurrent stop waits for the answers.
+      std::optional<Activity::Invocation> frame = activity_.tryEnter();
+      {
+        RequestMap ended;
+        {
+          const std::scoped_lock lock(mutex_);
+          ended = takeInFlightLocked();
+        }
+        failOutbound(ended, kRuntimeShutdownReason);
+      }
+      if (frame.has_value())
+      {
+        leaveToNextDrain(activity_.transferToLease(*frame));
+      }
+    }
+    catch (...)
+    {
+      // Runs inside Runtime::shutdown(), which is noexcept; completeWith() throws nothing.
+    }
+  }
+
   auto observeProgressLocked(const ProgressUpdate &update) -> SharedProgressCallback
   {
     const auto idIt = requestIdsByProgressToken_.find(update.progressToken);
@@ -1844,6 +2016,11 @@ private:
     {
       queuedStart->handler = admission.handler;
       entry->start = std::move(queuedStart);
+    }
+    else
+    {
+      // The calling thread runs the handler next: the request is taken in this step.
+      entry->handlerRunning = true;
     }
     entry->completion = std::move(completion);
     admission.entry = std::move(entry);
@@ -1961,6 +2138,12 @@ private:
       {
         removeInboundLocked(*entry);
       }
+      else
+      {
+        // Taken in the same step as the start: no sweep finds the request neither queued nor
+        // running between here and the handler call.
+        entry->handlerRunning = true;
+      }
     }
     if (closed)
     {
@@ -1970,9 +2153,11 @@ private:
     runInboundHandler(entry, *start->handler, start->context, start->request);
   }
 
-  /// Calls @p handler on the current thread, inside the caller's frame.
+  /// Calls @p handler on the current thread, inside the caller's frame, for a request the
+  /// caller marked as running its handler (InboundEntry::handlerRunning).
   auto runInboundHandler(const std::shared_ptr<InboundEntry> &entry, const AsyncRequestHandler &handler, const RequestContext &context, const Request &request) -> void
   {
+    detail::runRouterSyncHook(detail::RouterSyncPoint::kInboundHandlerStarting, request, errorReporter_);
     Responder responder;
     try
     {
@@ -1982,10 +2167,6 @@ private:
     {
       rejectInbound(entry, "Failed to dispatch inbound request.");
       return;
-    }
-    {
-      const std::scoped_lock lock(mutex_);
-      entry->handlerRunning = true;
     }
     try
     {
@@ -2114,6 +2295,9 @@ private:
   }
 
   std::shared_ptr<runtime::Runtime> runtime_;
+  /// See watchRuntimeShutdown(); written once, under runtimeShutdownWatchOnce_.
+  std::once_flag runtimeShutdownWatchOnce_;
+  ::mcp::detail::CancelRegistration runtimeShutdownWatch_;
   std::size_t maxConcurrentInFlightRequests_;
   HandlerConcurrency handlerConcurrency_;
   ErrorReporter errorReporter_;
@@ -2403,6 +2587,18 @@ auto detail::RouterAccess::whenIdle(Router &router, std::function<void()> callba
     return;
   }
   core->whenIdle(std::move(callback));
+}
+
+auto detail::setRouterSyncHook(std::function<void(RouterSyncPoint, const Request &)> hook) -> void
+{
+  RouterSyncHookSlot &slot = routerSyncHookSlot();
+  std::shared_ptr<const std::function<void(RouterSyncPoint, const Request &)>> installed;
+  if (hook)
+  {
+    installed = std::make_shared<const std::function<void(RouterSyncPoint, const Request &)>>(std::move(hook));
+  }
+  slot.installed.store(installed != nullptr, std::memory_order_release);
+  std::atomic_store(&slot.hook, std::move(installed));
 }
 
 }  // namespace mcp::jsonrpc

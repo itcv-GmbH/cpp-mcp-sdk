@@ -766,12 +766,14 @@ TEST_CASE("StreamableHttpServerRunner evicts idle sessions after idleSessionTime
 
 TEST_CASE("StreamableHttpServerRunner activity refreshes idle timer", "[server][streamable_http_runner]")
 {
-  // Create runner with moderate idle timeout
+  // The activity spans more than one idle timeout, in steps of a third of it: a session whose
+  // timer were not refreshed would be gone before the last post, and a stall of the machine has
+  // to exceed two seconds before a refreshed one is.
   mcp::server::StreamableHttpServerRunnerOptions options;
   options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
   options.transportOptions.http.endpoint.path = "/mcp";
   options.transportOptions.http.requireSessionId = true;
-  options.idleSessionTimeout = std::chrono::milliseconds(1500);
+  options.idleSessionTimeout = std::chrono::milliseconds(3000);
 
   mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
   runner.start();
@@ -792,10 +794,10 @@ TEST_CASE("StreamableHttpServerRunner activity refreshes idle timer", "[server][
   mcp_http::ServerResponse notificationResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sessionId));
   REQUIRE(notificationResponse.statusCode == 202);
 
-  // Wiggle activity below timeout threshold (every 500ms < 1500ms TTL)
-  for (int i = 0; i < 3; ++i)
+  // Wiggle activity below timeout threshold (every 1000ms < 3000ms TTL), for 4000ms in all
+  for (int i = 0; i < 4; ++i)
   {
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     mcp_http::ServerResponse wiggle = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), *sessionId));
     REQUIRE(wiggle.statusCode == 202);
   }

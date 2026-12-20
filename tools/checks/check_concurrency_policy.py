@@ -28,16 +28,31 @@ Patterns (regular expressions, therefore heuristic; see PATTERNS for the exact e
 
 Allow-list: {"$comment": "...", "entries": [{"file": "src/x.cpp", "pattern": "mutex", "allowed": 2,
 "justification": "...", "removed_by": "RTR"}]}, sorted by file then pattern, one entry per line.
-An entry may carry "approved_by" (owner approval record for a new or raised entry).
+An entry may carry "approved_by" (owner approval record for a new or raised entry) and "moved_from"
+(the src/ file its sites came from: an entry that is new for its (file, pattern) against OLD needs
+no approval when OLD has a (moved_from, pattern) entry and the allowed counts of every entry moved
+from it plus what the allow-list still allows there do not exceed OLD's count; anything else about
+the entry needs approval as before).
 
 Modes:
   (default)          check; exit 1 with one line per problem, followed by "file:line: pattern" for
                      every site of an offending (file, pattern)
   --against OLD      check, and also fail when an entry is new or raised against the allow-list OLD,
-                     unless it carries an approved_by that OLD's entry did not carry
+                     unless it carries an approved_by that OLD's entry did not carry or is a move
+  --record PATH      check (with --against OLD if given), and write the policy record with the
+                     result of each named check (CHECKS) to PATH, the input of the L7 lane's evidence
+                     record; exit 1 when a named check fails
   --list             print every match as "file:line: pattern: <source line>"
   --json [PATH]      write the policy record (counts per pattern and file) to PATH or stdout
   --generate         rewrite the allow-list from the current tree, keeping existing metadata
+
+Named checks (plan section 6.9 and Appendix B; each is the observable of one L7 scenario):
+  record-equals-target  the record equals the allow-list (every count equals its entry, every match
+                        has one) and every entry is labelled "keep": none waits for a package to remove it
+  this-capture-listed   the same for this_capture alone: every capture of raw this is in a kept entry
+                        of its file with the exact count
+  no-unapproved-entry   (with --against OLD only) no entry is new or raised against OLD without
+                        approval or a move
 
 Only the standard library is used: the lint job runs it on a bare Python image.
 """
@@ -49,18 +64,27 @@ import re
 import sys
 from bisect import bisect_right
 from pathlib import Path
-from typing import Dict, List, NamedTuple, Optional, Pattern, Tuple
+from typing import Dict, List, NamedTuple, Optional, Pattern, Set, Tuple
 
 ALLOWLIST_REL = Path("tools") / "checks" / "concurrency_allowlist.json"
 ALLOWLIST_COMMENT = (
     "Concurrency policy allow-list checked by tools/checks/check_concurrency_policy.py (plan section 6.9). "
     "One entry per (file, pattern); allowed is the exact match count. Lower or delete an entry in the commit that removes sites. "
-    "A new or raised entry needs owner approval recorded in approved_by. Regenerate with --generate."
+    "A new or raised entry needs owner approval recorded in approved_by, unless it is new and moved_from names the file "
+    "its sites came from and whose entry for the pattern gave up at least as many. Regenerate with --generate."
 )
 NEW_JUSTIFICATION = "baseline at T0"
-ENTRY_KEYS = ("file", "pattern", "allowed", "justification", "removed_by", "approved_by")
+ENTRY_KEYS = ("file", "pattern", "allowed", "justification", "removed_by", "approved_by", "moved_from")
 REMOVED_BY_RE = re.compile(r"^(keep|[A-Z][A-Z0-9]{1,4})$")
 SOURCE_SUFFIXES = (".cpp", ".hpp")
+KEEP = "keep"
+
+# The named checks of --record (see the module text).
+CHECK_TARGET = "record-equals-target"
+CHECK_THIS_CAPTURE = "this-capture-listed"
+CHECK_APPROVED = "no-unapproved-entry"
+CHECKS = (CHECK_TARGET, CHECK_THIS_CAPTURE, CHECK_APPROVED)
+THIS_CAPTURE = "this_capture"
 
 # First match wins; a path ending in "/" is a directory prefix, anything else an exact file.
 REMOVED_BY_TABLE = (
@@ -335,6 +359,8 @@ def load_allowlist(path: Path, label: str, problems: List[str], strict: bool = T
                 errors.append('"removed_by" must be "keep" or a package name such as "RTR"')
             if "approved_by" in entry and not _nonempty_string(entry["approved_by"]):
                 errors.append('"approved_by" must be a non-empty string when present')
+            if "moved_from" in entry and (not _valid_source_path(entry["moved_from"]) or entry["moved_from"] == entry["file"]):
+                errors.append('"moved_from" must be a relative src/... path to a .cpp or .hpp file other than "file" when present')
             if errors:
                 problems.append(f"{where}: malformed entry: " + "; ".join(errors))
                 continue
@@ -368,6 +394,8 @@ def generate_entries(matches: List[Match], existing: Dict[Key, dict]) -> List[di
         }
         if _nonempty_string(old.get("approved_by")):
             entry["approved_by"] = old["approved_by"]
+        if _nonempty_string(old.get("moved_from")):
+            entry["moved_from"] = old["moved_from"]
         entries.append(entry)
     return entries
 
@@ -383,8 +411,9 @@ def render_allowlist(entries: List[dict]) -> str:
 # --------------------------------------------------------------------------- checks
 
 
-def compare(root: Path, sites: Dict[Key, List[Match]], entries: Dict[Key, dict]) -> List[str]:
-    out: List[str] = []
+def compare_by_key(root: Path, sites: Dict[Key, List[Match]], entries: Dict[Key, dict]) -> Dict[Key, List[str]]:
+    """The problems of every offending (file, pattern), each followed by "file:line: pattern" for its sites."""
+    out: Dict[Key, List[str]] = {}
     for key in sorted(set(sites) | set(entries)):
         file, pattern = key
         found = sites.get(key, [])
@@ -407,20 +436,54 @@ def compare(root: Path, sites: Dict[Key, List[Match]], entries: Dict[Key, dict])
                 fix = "delete the entry" if count == 0 else f"lower the entry to {count}"
                 problems.append(f"{file}: {pattern}: {count} matches, allowed {allowed}: {fix} in the same commit")
         if problems:
-            out.extend(problems)
-            out.extend(f"{site.file}:{site.line}: {site.pattern}" for site in found)
+            out[key] = problems + [f"{site.file}:{site.line}: {site.pattern}" for site in found]
     return out
+
+
+def accepted_moves(entries: Dict[Key, dict], old: Dict[Key, dict]) -> Set[Key]:
+    """The entries that are new against OLD and need no approval because their sites moved.
+
+    The entries moved from one (file, pattern) of OLD are judged together: their allowed counts plus
+    what the allow-list still allows for that (file, pattern) must not exceed OLD's count there."""
+    moved: Dict[Key, List[Key]] = {}
+    for key, entry in entries.items():
+        source = entry.get("moved_from")
+        if key not in old and isinstance(source, str):
+            moved.setdefault((source, key[1]), []).append(key)
+    accepted: Set[Key] = set()
+    for source, targets in moved.items():
+        before = old.get(source)
+        remaining = entries[source]["allowed"] if source in entries else 0
+        if before is not None and remaining + sum(entries[target]["allowed"] for target in targets) <= before["allowed"]:
+            accepted.update(targets)
+    return accepted
 
 
 def compare_against(entries: Dict[Key, dict], old: Dict[Key, dict], old_label: str) -> List[str]:
     problems: List[str] = []
+    moves = accepted_moves(entries, old)
     for key in sorted(entries):
         entry = entries[key]
         before = old.get(key)
         approval = entry.get("approved_by")
         if before is None:
-            if not _nonempty_string(approval):
+            if _nonempty_string(approval) or key in moves:
+                continue
+            source = entry.get("moved_from")
+            if source is None:
                 problems.append(f'{key[0]}: {key[1]}: entry is new against {old_label} and has no "approved_by" owner approval')
+            elif (source, key[1]) not in old:
+                problems.append(
+                    f'{key[0]}: {key[1]}: entry is new against {old_label}, which has no {key[1]} entry for its "moved_from" {source}, '
+                    'and has no "approved_by" owner approval'
+                )
+            else:
+                remaining = entries[(source, key[1])]["allowed"] if (source, key[1]) in entries else 0
+                problems.append(
+                    f'{key[0]}: {key[1]}: entry is new against {old_label} and moved from {source}, but what moved from there '
+                    f'and the {remaining} still allowed there exceed its {old[(source, key[1])]["allowed"]} in {old_label}; '
+                    'it has no "approved_by" owner approval'
+                )
         elif entry["allowed"] > before["allowed"]:
             if not _nonempty_string(approval):
                 problems.append(
@@ -435,22 +498,72 @@ def compare_against(entries: Dict[Key, dict], old: Dict[Key, dict], old_label: s
     return problems
 
 
-def run_check(root: Path, allowlist: Path, against: Optional[Path] = None) -> Tuple[List[str], List[Match], Dict[Key, dict]]:
+def not_kept(entries: Dict[Key, dict]) -> Dict[Key, str]:
+    """A problem for every entry that is not labelled keep: the target allow-list has no other."""
+    return {
+        key: f'{key[0]}: {key[1]}: removed_by is {entry["removed_by"]!r}: every entry of the target allow-list is labelled "{KEEP}"'
+        for key, entry in sorted(entries.items())
+        if entry.get("removed_by") != KEEP
+    }
+
+
+def _verdict(problems: List[str]) -> dict:
+    return {"result": "fail" if problems else "pass", "problems": problems}
+
+
+def named_checks(
+    load_problems: List[str],
+    by_key: Dict[Key, List[str]],
+    entries: Dict[Key, dict],
+    against_problems: Optional[List[str]],
+    against_label: str,
+) -> Dict[str, dict]:
+    """The result of each named check (module text); no-unapproved-entry only with an OLD allow-list."""
+    target = list(load_problems)
+    capture = list(load_problems)
+    unkept = not_kept(entries)
+    for key in sorted(set(by_key) | set(unkept)):
+        lines = ([unkept[key]] if key in unkept else []) + by_key.get(key, [])
+        target.extend(lines)
+        if key[1] == THIS_CAPTURE:
+            capture.extend(lines)
+    checks = {CHECK_TARGET: _verdict(target), CHECK_THIS_CAPTURE: _verdict(capture)}
+    if against_problems is not None:
+        checks[CHECK_APPROVED] = dict(_verdict(against_problems), against=against_label)
+    return checks
+
+
+class PolicyResult(NamedTuple):
+    problems: List[str]
+    matches: List[Match]
+    entries: Dict[Key, dict]
+    checks: Dict[str, dict]
+
+
+def run_check(root: Path, allowlist: Path, against: Optional[Path] = None) -> PolicyResult:
     root = root.resolve()
-    problems: List[str] = []
     if not (root / "src").is_dir():
-        return [f"{root.as_posix()}: no src/ directory to scan"], [], {}
+        return PolicyResult([f"{root.as_posix()}: no src/ directory to scan"], [], {}, {})
     matches = scan(root)
-    entries = load_allowlist(allowlist, display_path(allowlist, root), problems)
-    if entries is None:
-        return problems, matches, {}
-    problems.extend(compare(root, enforced_sites(matches), entries))
+    load_problems: List[str] = []
+    loaded = load_allowlist(allowlist, display_path(allowlist, root), load_problems)
+    entries = loaded if loaded is not None else {}
+    by_key = compare_by_key(root, enforced_sites(matches), entries) if loaded is not None else {}
+    problems = load_problems + [line for key in sorted(by_key) for line in by_key[key]]
+    against_problems: Optional[List[str]] = None
+    against_label = ""
     if against is not None:
-        old_label = display_path(against, root)
-        old = load_allowlist(against, old_label, problems, strict=False)
-        if old is not None:
-            problems.extend(compare_against(entries, old, old_label))
-    return problems, matches, entries
+        against_label = display_path(against, root)
+        if loaded is None:
+            # Without a usable allow-list nothing can be compared; its problems are reported above.
+            against_problems = list(load_problems)
+        else:
+            against_problems = []
+            old = load_allowlist(against, against_label, against_problems, strict=False)
+            if old is not None:
+                against_problems.extend(compare_against(entries, old, against_label))
+            problems.extend(against_problems)
+    return PolicyResult(problems, matches, entries, named_checks(load_problems, by_key, entries, against_problems, against_label))
 
 
 def policy_record(matches: List[Match]) -> dict:
@@ -481,9 +594,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     mode.add_argument("--json", nargs="?", const="-", metavar="PATH", help="write the policy record to PATH (default: stdout)")
     mode.add_argument("--generate", action="store_true", help="rewrite the allow-list from the current tree")
     parser.add_argument("--against", type=Path, metavar="OLD_ALLOWLIST", help="also fail on entries new or raised against OLD_ALLOWLIST")
+    parser.add_argument("--record", type=Path, metavar="PATH", help="also write the policy record with the result of each named check to PATH")
     args = parser.parse_args(argv)
-    if args.against is not None and (args.list or args.json is not None or args.generate):
-        parser.error("--against works only in check mode")
+    if (args.against is not None or args.record is not None) and (args.list or args.json is not None or args.generate):
+        parser.error("--against and --record work only in check mode")
 
     root = args.root.resolve()
     allowlist = args.allowlist if args.allowlist is not None else root / ALLOWLIST_REL
@@ -519,13 +633,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"wrote {len(entries)} entries to {display_path(allowlist, root)}")
         return 0
 
-    problems, matches, entries = run_check(root, allowlist, args.against)
+    result = run_check(root, allowlist, args.against)
+    problems = list(result.problems)
+    if args.record is not None and result.checks:
+        # The target check also refuses an entry that check mode accepts: one not labelled keep.
+        problems.extend(not_kept(result.entries).values())
+        record = policy_record(result.matches)
+        record["checks"] = result.checks
+        args.record.parent.mkdir(parents=True, exist_ok=True)
+        args.record.write_text(format_record(record), encoding="utf-8")
+        summary = ", ".join(f"{name} {check['result']}" for name, check in result.checks.items())
+        print(f"wrote the policy record {display_path(args.record, root)}: {summary}")
     if problems:
         for problem in problems:
             print(problem)
         return 1
-    total = sum(1 for match in matches if match.pattern in ENFORCED)
-    print(f"OK: concurrency policy: {total} enforced matches agree with {len(entries)} allow-list entries")
+    total = sum(1 for match in result.matches if match.pattern in ENFORCED)
+    print(f"OK: concurrency policy: {total} enforced matches agree with {len(result.entries)} allow-list entries")
     return 0
 
 

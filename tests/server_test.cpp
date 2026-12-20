@@ -3,10 +3,13 @@
 #include <condition_variable>
 #include <cstdint>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <thread>
 #include <utility>
@@ -16,6 +19,8 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_exception.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session.hpp>
 #include <mcp/runtime/runtime.hpp>
@@ -23,6 +28,8 @@
 #include <mcp/sdk/version.hpp>
 #include <mcp/server.hpp>
 #include <mcp/server/all.hpp>
+
+#include "concurrency/cm_support.hpp"
 
 namespace
 {
@@ -2529,6 +2536,396 @@ TEST_CASE("Server::stop aborts in-flight legacy sendRequest futures and cancels 
   REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(postStopFuture.get()));
 }
 
+namespace
+{
+
+/// How long the shutdown of a server's runtime may take when it ends what waits for it.
+constexpr std::chrono::seconds kServerShutdownReturns {5};
+/// How long the task work below waits for the client's reply: longer than kServerShutdownReturns,
+/// so a shutdown that waits for the work instead of ending its request misses that bound.
+constexpr std::chrono::seconds kTaskWorkWaitsForReply {10};
+constexpr const char *kRuntimeShutdownMessage = "Runtime shut down before response was received.";
+
+auto errorMessageOf(const mcp::jsonrpc::Response &response) -> std::string
+{
+  const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&response);
+  return error != nullptr ? error->error.message : std::string();
+}
+
+}  // namespace
+
+// A server whose client never answers has two requests to it in flight when the server's runtime
+// shuts down: one sent with Server::sendRequest() from a thread of the application, and one that
+// the task work of a task-augmented tools/call waits for on a handler thread. The shutdown ends
+// both with its error: when it returns, the future is ready, and the task work, which the shutdown
+// joins, has returned with that error. stop() afterwards returns.
+TEST_CASE("Server: the shutdown of its runtime ends its requests in flight, also the one its task work waits for", "[server][tasks][runtime]")
+{
+  struct SharedState
+  {
+    std::promise<void> workWaiting;
+    std::once_flag workWaitingOnce;
+    std::mutex mutex;
+    bool workReturned = false;
+    std::string workReply;
+    std::size_t requestsSent = 0;
+  };
+  const auto state = std::make_shared<SharedState>();
+  std::future<void> workWaiting = state->workWaiting.get_future();
+
+  mcp::runtime::RuntimeOptions runtimeOptions;
+  runtimeOptions.ioThreads = 1;
+  runtimeOptions.handlerThreads = 2;
+  runtimeOptions.blockingThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeOptions);
+
+  mcp::lifecycle::session::ToolsCapability toolsCapability;
+  mcp::lifecycle::session::TasksCapability tasksCapability;
+  tasksCapability.toolsCall = true;
+  mcp::server::ServerConfiguration configuration;
+  configuration.runtime = runtime;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
+  configuration.taskStore = std::make_shared<mcp::util::InMemoryTaskStore>();
+  const std::shared_ptr<mcp::server::Server> server = mcp::server::Server::create(std::move(configuration));
+  const std::weak_ptr<mcp::server::Server> weakServer = server;
+  // The client never answers.
+  server->setOutboundMessageSender(
+    [state](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &message) -> void
+    {
+      if (std::holds_alternative<mcp::jsonrpc::Request>(message))
+      {
+        const std::scoped_lock lock(state->mutex);
+        ++state->requestsSent;
+      }
+    });
+
+  mcp::server::ToolDefinition toolDefinition = makeToolDefinition("asks-the-client");
+  toolDefinition.execution = mcp::jsonrpc::JsonValue::object();
+  (*toolDefinition.execution)["taskSupport"] = "optional";
+  server->registerTool(toolDefinition,
+                       [state, weakServer](const mcp::server::ToolCallContext &callContext) -> mcp::server::CallToolResult
+                       {
+                         if (const auto owner = weakServer.lock())
+                         {
+                           mcp::jsonrpc::Request question;
+                           question.id = std::int64_t {79001};
+                           question.method = "ping";
+                           std::future<mcp::jsonrpc::Response> reply = owner->sendRequest(callContext.requestContext, std::move(question));
+                           std::call_once(state->workWaitingOnce, [&state]() -> void { state->workWaiting.set_value(); });
+                           if (reply.wait_for(kTaskWorkWaitsForReply) == std::future_status::ready)
+                           {
+                             const mcp::jsonrpc::Response replied = reply.get();
+                             const std::scoped_lock lock(state->mutex);
+                             state->workReply = errorMessageOf(replied);
+                           }
+                         }
+                         const std::scoped_lock lock(state->mutex);
+                         state->workReturned = true;
+                         return mcp::server::CallToolResult::text("done");
+                       });
+
+  completeInitialization(*server);
+
+  mcp::jsonrpc::Request createRequest;
+  createRequest.id = std::int64_t {7900};
+  createRequest.method = "tools/call";
+  createRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*createRequest.params)["name"] = "asks-the-client";
+  (*createRequest.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
+  (*createRequest.params)["arguments"]["value"] = "payload";
+  (*createRequest.params)["task"] = mcp::jsonrpc::JsonValue::object();
+  (*createRequest.params)["task"]["ttl"] = std::int64_t {10000};
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(dispatchRequest(*server, createRequest)));
+  REQUIRE(workWaiting.wait_for(kServerShutdownReturns) == std::future_status::ready);
+
+  mcp::jsonrpc::Request ping;
+  ping.id = std::int64_t {79002};
+  ping.method = "ping";
+  std::future<mcp::jsonrpc::Response> answered = server->sendRequest({}, std::move(ping));
+  {
+    const std::scoped_lock lock(state->mutex);
+    REQUIRE(state->requestsSent == 2U);
+  }
+  REQUIRE(answered.wait_for(std::chrono::milliseconds {0}) == std::future_status::timeout);
+
+  struct AtReturn
+  {
+    bool answered = false;
+    bool workReturned = false;
+  };
+  const auto shutdownReturned = std::make_shared<std::promise<AtReturn>>();
+  std::future<AtReturn> returned = shutdownReturned->get_future();
+  std::thread shutdown(
+    [runtime, state, &answered, shutdownReturned]() -> void
+    {
+      runtime->shutdown();
+      AtReturn seen;
+      seen.answered = answered.wait_for(std::chrono::milliseconds {0}) == std::future_status::ready;
+      const std::scoped_lock lock(state->mutex);
+      seen.workReturned = state->workReturned;
+      shutdownReturned->set_value(seen);
+    });
+  const bool returnedInTime = returned.wait_for(kServerShutdownReturns) == std::future_status::ready;
+  shutdown.join();
+
+  CHECK(returnedInTime);
+  const AtReturn seen = returned.get();
+  CHECK(seen.answered);
+  CHECK(seen.workReturned);
+  REQUIRE(answered.wait_for(std::chrono::milliseconds {0}) == std::future_status::ready);
+  CHECK(errorMessageOf(answered.get()) == kRuntimeShutdownMessage);
+  {
+    const std::scoped_lock lock(state->mutex);
+    CHECK(state->workReply == kRuntimeShutdownMessage);
+  }
+
+  std::future<void> stopped = std::async(std::launch::async, [&server]() -> void { server->stop(); });
+  REQUIRE(stopped.wait_for(kServerShutdownReturns) == std::future_status::ready);
+  stopped.get();
+}
+
+namespace
+{
+
+/// How long the session's stop gets to begin once the DELETE of its session has been answered:
+/// it begins when the last request of the session lets go of it, which is around that answer.
+constexpr std::chrono::milliseconds kClosedSessionSettles {200};
+
+/// What the servers of the runner below report to the test.
+struct ClosedSessionState
+{
+  std::mutex mutex;
+  int serversBuilt = 0;
+  /// The server whose tool sent the request to the client, and that request's future.
+  int askingServer = 0;
+  std::optional<std::future<mcp::jsonrpc::Response>> reply;
+  /// The thread that destroyed the handlers of each server, by server number.
+  std::map<int, std::thread::id> handlersDestroyedOn;
+  /// Set when the thread that destroys the request's progress callback is held there.
+  std::promise<void> destroying;
+  std::promise<void> releasePromise;
+  std::shared_future<void> release = releasePromise.get_future().share();
+  std::once_flag releaseOnce;
+
+  auto releaseDestroyer() -> void
+  {
+    std::call_once(releaseOnce, [this]() -> void { releasePromise.set_value(); });
+  }
+};
+
+/// Captured by the handlers of server number `server`: records the thread that destroys them.
+struct HandlerWitness
+{
+  HandlerWitness(std::shared_ptr<ClosedSessionState> stateIn, int serverIn)
+    : state(std::move(stateIn))
+    , server(serverIn)
+  {
+  }
+  ~HandlerWitness()
+  {
+    const std::scoped_lock lock(state->mutex);
+    state->handlersDestroyedOn.emplace(server, std::this_thread::get_id());
+  }
+  HandlerWitness(const HandlerWitness &) = delete;
+  HandlerWitness(HandlerWitness &&) = delete;
+  auto operator=(const HandlerWitness &) -> HandlerWitness & = delete;
+  auto operator=(HandlerWitness &&) -> HandlerWitness & = delete;
+
+  std::shared_ptr<ClosedSessionState> state;
+  int server;
+};
+
+/// Captured by the progress callback of the request to the client: the thread that ends that
+/// request destroys it, and is held there until the test releases it.
+struct HoldsItsDestroyer
+{
+  explicit HoldsItsDestroyer(std::shared_ptr<ClosedSessionState> stateIn)
+    : state(std::move(stateIn))
+  {
+  }
+  ~HoldsItsDestroyer()
+  {
+    state->destroying.set_value();
+    static_cast<void>(state->release.wait_for(kServerShutdownReturns));
+  }
+  HoldsItsDestroyer(const HoldsItsDestroyer &) = delete;
+  HoldsItsDestroyer(HoldsItsDestroyer &&) = delete;
+  auto operator=(const HoldsItsDestroyer &) -> HoldsItsDestroyer & = delete;
+  auto operator=(HoldsItsDestroyer &&) -> HoldsItsDestroyer & = delete;
+
+  std::shared_ptr<ClosedSessionState> state;
+};
+
+/// Lets a held destroyer go when the case ends, also when it fails half way.
+struct ReleaseDestroyerOnExit
+{
+  explicit ReleaseDestroyerOnExit(std::shared_ptr<ClosedSessionState> stateIn)
+    : state(std::move(stateIn))
+  {
+  }
+  ~ReleaseDestroyerOnExit() { state->releaseDestroyer(); }
+  ReleaseDestroyerOnExit(const ReleaseDestroyerOnExit &) = delete;
+  ReleaseDestroyerOnExit(ReleaseDestroyerOnExit &&) = delete;
+  auto operator=(const ReleaseDestroyerOnExit &) -> ReleaseDestroyerOnExit & = delete;
+  auto operator=(ReleaseDestroyerOnExit &&) -> ReleaseDestroyerOnExit & = delete;
+
+  std::shared_ptr<ClosedSessionState> state;
+};
+
+auto makeSessionRequest(mcp::transport::http::ServerRequestMethod method, std::string body, const std::optional<std::string> &sessionId) -> mcp::transport::http::ServerRequest
+{
+  mcp::transport::http::ServerRequest request;
+  request.method = method;
+  request.path = "/mcp";
+  request.body = std::move(body);
+  if (method == mcp::transport::http::ServerRequestMethod::kPost)
+  {
+    mcp::transport::http::setHeader(request.headers, mcp::transport::http::kHeaderContentType, "application/json");
+  }
+  if (sessionId.has_value())
+  {
+    mcp::transport::http::setHeader(request.headers, mcp::transport::http::kHeaderMcpSessionId, *sessionId);
+    mcp::transport::http::setHeader(request.headers, mcp::transport::http::kHeaderMcpProtocolVersion, std::string(mcp::sdk::kProtocolVersion20251125));
+  }
+  return request;
+}
+
+}  // namespace
+
+// A session of a StreamableHttpServerRunner closes (DELETE) while the shutdown of its server's
+// runtime ends the last work of that server, a request to the client: the thread inside
+// shutdown() is held in that delivery, destroying the request's progress callback, when the runner
+// starts the server's asynchronous stop, which waits until the server's router has no work left.
+// That stop finishes, and the server and its handlers are destroyed, not on the thread inside
+// shutdown() but on the next thread that drains the router - at the latest the runner's stop(),
+// which returns. The runner's transport runs on a runtime of its own, which stays up.
+TEST_CASE("Server: a server whose runner stops it for a closed session while the shutdown of its runtime ends its last request is not destroyed on the thread inside shutdown()",
+          "[server][runtime]")
+{
+  namespace http = mcp::transport::http;
+  mcp::runtime::RuntimeOptions transportRuntimeOptions;
+  transportRuntimeOptions.ioThreads = 2;
+  transportRuntimeOptions.handlerThreads = 2;
+  transportRuntimeOptions.blockingThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> transportRuntime = mcp::runtime::Runtime::create(transportRuntimeOptions);
+  mcp::runtime::RuntimeOptions serverRuntimeOptions;
+  serverRuntimeOptions.ioThreads = 1;
+  serverRuntimeOptions.handlerThreads = 1;
+  serverRuntimeOptions.blockingThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> serverRuntime = mcp::runtime::Runtime::create(serverRuntimeOptions);
+  const auto state = std::make_shared<ClosedSessionState>();
+  std::future<void> destroying = state->destroying.get_future();
+
+  mcp::server::ServerFactory factory = [state, serverRuntime]() -> std::shared_ptr<mcp::server::Server>
+  {
+    int number = 0;
+    {
+      const std::scoped_lock lock(state->mutex);
+      number = ++state->serversBuilt;
+    }
+    mcp::server::ServerConfiguration configuration;
+    configuration.runtime = serverRuntime;
+    configuration.capabilities =
+      mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+    const std::shared_ptr<mcp::server::Server> server = mcp::server::Server::create(std::move(configuration));
+    const std::weak_ptr<mcp::server::Server> weakServer = server;
+    const auto witness = std::make_shared<HandlerWitness>(state, number);
+    server->registerTool(makeToolDefinition("asks-the-client"),
+                         [state, weakServer, witness](const mcp::server::ToolCallContext &callContext) -> mcp::server::CallToolResult
+                         {
+                           if (const std::shared_ptr<mcp::server::Server> owner = weakServer.lock())
+                           {
+                             mcp::jsonrpc::Request question;
+                             question.id = std::int64_t {79101};
+                             question.method = "ping";
+                             mcp::jsonrpc::OutboundRequestOptions options;
+                             options.onProgress = [held = std::make_shared<HoldsItsDestroyer>(state)](const mcp::jsonrpc::RequestContext &,
+                                                                                                      const mcp::jsonrpc::ProgressUpdate &) -> void { static_cast<void>(held); };
+                             std::future<mcp::jsonrpc::Response> reply = owner->sendRequest(callContext.requestContext, std::move(question), std::move(options));
+                             const std::scoped_lock lock(state->mutex);
+                             state->askingServer = witness->server;
+                             state->reply = std::move(reply);
+                           }
+                           return mcp::server::CallToolResult::text("asked");
+                         });
+    return server;
+  };
+
+  mcp::server::StreamableHttpServerRunnerOptions runnerOptions;
+  runnerOptions.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  runnerOptions.transportOptions.http.endpoint.path = "/mcp";
+  runnerOptions.transportOptions.http.requireSessionId = true;
+  runnerOptions.runtime = transportRuntime;
+  mcp::server::StreamableHttpServerRunner runner(std::move(factory), std::move(runnerOptions));
+  runner.start();
+  const ReleaseDestroyerOnExit releaseOnExit(state);
+
+  http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+  clientOptions.requestTimeout = std::chrono::milliseconds {30000};
+  const http::HttpClientRuntime client(clientOptions);
+
+  const http::ServerResponse initialized =
+    client.execute(makeSessionRequest(http::ServerRequestMethod::kPost,
+                                      R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":")" + std::string(mcp::sdk::kProtocolVersion20251125)
+                                        + R"(","capabilities":{},"clientInfo":{"name":"server-test","version":"1.0.0"}}})",
+                                      std::nullopt));
+  REQUIRE(initialized.statusCode == 200U);
+  const std::optional<std::string> sessionId = http::getHeader(initialized.headers, http::kHeaderMcpSessionId);
+  REQUIRE(sessionId.has_value());
+  REQUIRE(client.execute(makeSessionRequest(http::ServerRequestMethod::kPost, R"({"jsonrpc":"2.0","method":"notifications/initialized"})", sessionId)).statusCode == 202U);
+  const http::ServerResponse asked = client.execute(makeSessionRequest(
+    http::ServerRequestMethod::kPost, R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"asks-the-client","arguments":{"value":"payload"}}})", sessionId));
+  INFO("tools/call: HTTP " << asked.statusCode << " " << asked.body);
+  REQUIRE(asked.statusCode == 200U);
+  int askingServer = 0;
+  {
+    const std::scoped_lock lock(state->mutex);
+    REQUIRE(state->reply.has_value());
+    REQUIRE(state->reply->wait_for(std::chrono::milliseconds {0}) == std::future_status::timeout);
+    askingServer = state->askingServer;
+  }
+
+  // The thread stays alive until the case ends: a thread that destroyed the handlers carries its id
+  // only if it is that thread (see cm_support::ParkedThread).
+  const cm_support::ParkedThread shutdown([serverRuntime]() -> void { serverRuntime->shutdown(); });
+  const bool held = destroying.wait_for(kServerShutdownReturns) == std::future_status::ready;
+  std::uint16_t closeStatus = 0;
+  try
+  {
+    closeStatus = client.execute(makeSessionRequest(http::ServerRequestMethod::kDelete, std::string(), sessionId)).statusCode;
+  }
+  catch (const std::exception &)
+  {
+    // Checked below: the session did not close.
+  }
+  std::this_thread::sleep_for(kClosedSessionSettles);
+  state->releaseDestroyer();
+  shutdown.awaitReturned();
+
+  REQUIRE(held);
+  CHECK(closeStatus >= 200U);
+  CHECK(closeStatus < 300U);
+  {
+    const std::scoped_lock lock(state->mutex);
+    REQUIRE(state->reply->wait_for(std::chrono::milliseconds {0}) == std::future_status::ready);
+    CHECK(errorMessageOf(state->reply->get()) == kRuntimeShutdownMessage);
+    const auto destroyed = state->handlersDestroyedOn.find(askingServer);
+    if (destroyed != state->handlersDestroyedOn.end())
+    {
+      CHECK(destroyed->second != shutdown.id());
+    }
+  }
+
+  std::future<void> stopped = std::async(std::launch::async, [&runner]() -> void { runner.stop(); });
+  REQUIRE(stopped.wait_for(kServerShutdownReturns) == std::future_status::ready);
+  stopped.get();
+  const std::scoped_lock lock(state->mutex);
+  const auto destroyed = state->handlersDestroyedOn.find(askingServer);
+  REQUIRE(destroyed != state->handlersDestroyedOn.end());
+  CHECK(destroyed->second != shutdown.id());
+}
+
 TEST_CASE("Task worker dropping the last Server reference invokes no errorReporter or task store write after Server destruction", "[server][tasks][teardown][TSK-N-783]")
 {
   struct SpyTaskStore final : public mcp::util::TaskStore
@@ -3004,4 +3401,215 @@ TEST_CASE("ToolTaskContext mutators after worker drops the last Server reference
   REQUIRE_FALSE(pollResult->load());
   REQUIRE_FALSE(inputResult->load());
   REQUIRE(postDestroyCalls->load() == 0);
+}
+
+namespace
+{
+
+/// The input of a StdioServerRunner::run(): serves its text, then holds the end of the input back
+/// until release(), so the run cannot end before the test has seen what it waits for.
+class HeldOpenInput final : public std::streambuf
+{
+public:
+  explicit HeldOpenInput(std::string text)
+    : text_(std::move(text))
+  {
+    char *const data = text_.data();
+    setg(data, data, data + text_.size());  // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic) - the get area ends one past the text
+  }
+
+  auto release() -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      released_ = true;
+    }
+    condition_.notify_all();
+  }
+
+protected:
+  auto underflow() -> int_type override
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    condition_.wait(lock, [this]() -> bool { return released_; });
+    return traits_type::eof();
+  }
+
+private:
+  std::string text_;
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  bool released_ = false;
+};
+
+/// A private runtime with one handler thread: work on its handler executor runs on that thread.
+auto makeOneHandlerThreadRuntime() -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.handlerThreads = 1;
+  return mcp::runtime::Runtime::create(options);
+}
+
+/// The handler thread of a runtime made by makeOneHandlerThreadRuntime().
+auto handlerThreadOf(const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> std::thread::id
+{
+  std::promise<std::thread::id> threadId;
+  std::future<std::thread::id> observed = threadId.get_future();
+  boost::asio::post(runtime->handlerExecutor(), [&threadId]() -> void { threadId.set_value(std::this_thread::get_id()); });
+  return observed.get();
+}
+
+/// The threads on which a stdio runner ran the handler and the task work of one task-augmented
+/// tools/call of a server built from a configuration.
+struct ServingThreads
+{
+  std::thread::id handler;
+  std::thread::id taskWork;
+};
+
+auto observeServingThreads(mcp::server::ServerConfiguration configuration) -> ServingThreads
+{
+  mcp::lifecycle::session::ToolsCapability toolsCapability;
+  mcp::lifecycle::session::TasksCapability tasksCapability;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
+  const std::shared_ptr<mcp::server::Server> server = mcp::server::Server::create(std::move(configuration));
+
+  const auto handlerThread = std::make_shared<std::promise<std::thread::id>>();
+  const auto taskWorkThread = std::make_shared<std::promise<std::thread::id>>();
+  std::future<std::thread::id> handlerObserved = handlerThread->get_future();
+  std::future<std::thread::id> taskWorkObserved = taskWorkThread->get_future();
+  server->registerTool(makeToolDefinition("where"),
+                       [handlerThread, taskWorkThread](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                       {
+                         handlerThread->set_value(std::this_thread::get_id());
+                         return mcp::server::CallToolResult::runAsTask(
+                           [taskWorkThread](mcp::server::ToolTaskContext &) -> mcp::server::CallToolResult
+                           {
+                             taskWorkThread->set_value(std::this_thread::get_id());
+                             return mcp::server::CallToolResult::text("done");
+                           });
+                       });
+
+  mcp::jsonrpc::Request call = makeModernEnvelope("tools/call", 1);
+  (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"] = mcp::jsonrpc::JsonValue::object();
+  (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] = mcp::jsonrpc::JsonValue::object();
+  (*call.params)["name"] = "where";
+  (*call.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
+  (*call.params)["arguments"]["value"] = "x";
+
+  HeldOpenInput inputBuffer(mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {call}) + '\n');
+  std::istream input(&inputBuffer);
+  std::ostringstream output;
+  std::ostringstream errors;
+  mcp::server::StdioServerRunner runner([server]() -> std::shared_ptr<mcp::server::Server> { return server; });
+  std::exception_ptr runError;
+  std::thread reader(
+    [&runner, &input, &output, &errors, &runError]() -> void
+    {
+      try
+      {
+        runner.run(input, output, errors);
+      }
+      catch (...)
+      {
+        runError = std::current_exception();
+      }
+    });
+
+  const bool handlerRan = handlerObserved.wait_for(std::chrono::seconds {10}) == std::future_status::ready;
+  const bool taskWorkRan = taskWorkObserved.wait_for(std::chrono::seconds {10}) == std::future_status::ready;
+  inputBuffer.release();
+  reader.join();
+
+  REQUIRE_FALSE(runError);
+  REQUIRE(handlerRan);
+  REQUIRE(taskWorkRan);
+  return ServingThreads {handlerObserved.get(), taskWorkObserved.get()};
+}
+
+}  // namespace
+
+TEST_CASE("server: a routerOptionsOverride runtime other than the server's runtime is refused at construction", "[server][runtime]")
+{
+  const auto serverRuntime = mcp::runtime::Runtime::manual();
+  mcp::jsonrpc::RouterOptions routerOptions;
+  routerOptions.runtime = mcp::runtime::Runtime::manual();
+
+  SECTION("the server's runtime is ServerConfiguration::runtime")
+  {
+    mcp::server::ServerConfiguration configuration;
+    configuration.runtime = serverRuntime;
+    configuration.routerOptionsOverride = routerOptions;
+    REQUIRE_THROWS_MATCHES(mcp::server::Server::create(std::move(configuration)),
+                           std::invalid_argument,
+                           Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("ServerConfiguration::runtime")
+                                                           && Catch::Matchers::ContainsSubstring("ServerConfiguration::routerOptionsOverride->runtime")));
+  }
+
+  SECTION("the server's runtime is sessionOptions.runtime")
+  {
+    mcp::server::ServerConfiguration configuration;
+    configuration.sessionOptions.runtime = serverRuntime;
+    configuration.routerOptionsOverride = routerOptions;
+    REQUIRE_THROWS_MATCHES(mcp::server::Server::create(std::move(configuration)),
+                           std::invalid_argument,
+                           Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("ServerConfiguration::sessionOptions.runtime")
+                                                           && Catch::Matchers::ContainsSubstring("ServerConfiguration::routerOptionsOverride->runtime")));
+  }
+
+  SECTION("the server is constructed over a session of its own")
+  {
+    mcp::lifecycle::session::SessionOptions sessionOptions;
+    sessionOptions.runtime = serverRuntime;
+    auto session = std::make_shared<mcp::lifecycle::Session>(sessionOptions);
+    mcp::server::ServerConfiguration configuration;
+    configuration.runtime = serverRuntime;
+    configuration.routerOptionsOverride = routerOptions;
+    REQUIRE_THROWS_MATCHES(mcp::server::Server(std::move(session), std::move(configuration)),
+                           std::invalid_argument,
+                           Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("ServerConfiguration::runtime")
+                                                           && Catch::Matchers::ContainsSubstring("ServerConfiguration::routerOptionsOverride->runtime")));
+  }
+}
+
+TEST_CASE("server: a runner runs the request handlers and the task work of a server on its one runtime", "[server][runtime]")
+{
+  const auto serverRuntime = makeOneHandlerThreadRuntime();
+  const auto sessionRuntime = makeOneHandlerThreadRuntime();
+  const std::thread::id serverThread = handlerThreadOf(serverRuntime);
+  const std::thread::id sessionThread = handlerThreadOf(sessionRuntime);
+  REQUIRE(serverThread != sessionThread);
+
+  SECTION("the override names the server's runtime; the session runs on another")
+  {
+    mcp::server::ServerConfiguration configuration;
+    configuration.runtime = serverRuntime;
+    configuration.sessionOptions.runtime = sessionRuntime;
+    configuration.routerOptionsOverride = mcp::jsonrpc::RouterOptions {};
+    configuration.routerOptionsOverride->runtime = serverRuntime;
+    const ServingThreads observed = observeServingThreads(std::move(configuration));
+    CHECK(observed.handler == serverThread);
+    CHECK(observed.taskWork == serverThread);
+  }
+
+  SECTION("the override names no runtime; the session runs on another")
+  {
+    mcp::server::ServerConfiguration configuration;
+    configuration.runtime = serverRuntime;
+    configuration.sessionOptions.runtime = sessionRuntime;
+    configuration.routerOptionsOverride = mcp::jsonrpc::RouterOptions {};
+    const ServingThreads observed = observeServingThreads(std::move(configuration));
+    CHECK(observed.handler == serverThread);
+    CHECK(observed.taskWork == serverThread);
+  }
+
+  SECTION("only the override names a runtime")
+  {
+    mcp::server::ServerConfiguration configuration;
+    configuration.routerOptionsOverride = mcp::jsonrpc::RouterOptions {};
+    configuration.routerOptionsOverride->runtime = serverRuntime;
+    const ServingThreads observed = observeServingThreads(std::move(configuration));
+    CHECK(observed.handler == serverThread);
+    CHECK(observed.taskWork == serverThread);
+  }
 }

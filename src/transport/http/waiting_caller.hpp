@@ -33,11 +33,16 @@ public:
     wake_.notify_one();
   }
 
-  /// From the operation: its outcome.
+  /// From the operation, or from what ends the wait in its place: an outcome. The first one
+  /// counts; a later one is destroyed when this call returns, outside the lock.
   auto finish(Outcome outcome) -> void
   {
     {
       const std::scoped_lock lock(mutex_);
+      if (outcome_.has_value())
+      {
+        return;
+      }
       outcome_ = std::move(outcome);
     }
     wake_.notify_one();

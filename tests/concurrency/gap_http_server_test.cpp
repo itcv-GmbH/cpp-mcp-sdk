@@ -5,6 +5,7 @@
 // [cm-prefix] does not pass on the code it was written against; the registry
 // (tests/extensions/registry/gap_http_server.json) records which ones.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -23,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -2666,7 +2669,15 @@ TEST_CASE("http runtime: stop() that comes while the first handler call of a fra
   }
 }
 
-TEST_CASE("http runtime: a second stop() that comes while another stop() waits for a running handler returns at once, and the first returns only once that handler returned",
+namespace
+{
+
+/// How long a case gives a stop() that has to wait for another one to return too early.
+constexpr std::chrono::milliseconds kEarlyReturnWindow {500};
+
+}  // namespace
+
+TEST_CASE("http runtime: a second stop() from another thread that comes while another stop() waits for a running handler returns only once that handler returned",
           "[concurrency][gap]")
 {
   const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
@@ -2687,23 +2698,109 @@ TEST_CASE("http runtime: a second stop() that comes while another stop() waits f
   REQUIRE(witness.awaitCancelled());
   REQUIRE_FALSE(httpRuntime.isRunning());
   std::future<bool> secondStopped = stopAfterAnswerAsync(httpRuntime, handlerReleased);
-  // The second stop() finds the first one under way and returns without waiting for the
-  // handler; the first one still waits for it.
-  const bool secondReturnedWhileHeld = secondStopped.wait_for(kWait) == std::future_status::ready;
-  const bool firstReturnedWhileHeld = firstStopped.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+  // The second stop() finds the first one under way and waits until that one has ended the run.
+  const bool secondReturnedWhileHeld = secondStopped.wait_for(kEarlyReturnWindow) == std::future_status::ready;
   handlerReleased->store(true);
   call.release();
   REQUIRE(firstStopped.wait_for(kStopBound) == std::future_status::ready);
   REQUIRE(secondStopped.wait_for(kStopBound) == std::future_status::ready);
-  CHECK(secondReturnedWhileHeld);
-  CHECK_FALSE(firstReturnedWhileHeld);
+  CHECK_FALSE(secondReturnedWhileHeld);
   CHECK(firstStopped.get());
-  CHECK_FALSE(secondStopped.get());
+  CHECK(secondStopped.get());
 
   REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
   const OnlyReply received = reply.get();
   REQUIRE(received.reply.answered);
   CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 200U);
+  CHECK(received.reply.body == "the handler's answer");
+}
+
+TEST_CASE("http runtime: destroying the runtime on another thread while a stop() waits for a running handler returns only once that handler returned", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const HeldHandlerCall call(false);
+  StopWitness witness;
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  auto owned = std::make_unique<mcp_http::HttpServerRuntime>(options);
+  installBesideWitness(*owned, witness.server(), call.answeringHandler());
+  owned->start();
+  const std::uint16_t port = owned->localPort();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(port);
+  REQUIRE(call.awaitEntered());
+  REQUIRE(witness.send(port));
+  const auto handlerReleased = std::make_shared<std::atomic<bool>>(false);
+  std::future<bool> stopped = stopAfterAnswerAsync(*owned, handlerReleased);
+  REQUIRE(witness.awaitCancelled());
+  std::future<bool> destroyed = std::async(std::launch::async,
+                                           [&owned, handlerReleased]() -> bool
+                                           {
+                                             owned.reset();
+                                             return handlerReleased->load();
+                                           });
+  if (destroyed.wait_for(kEarlyReturnWindow) == std::future_status::ready)
+  {
+    // The stop() in progress still uses the runtime's state, which the destruction let go.
+    cm_support::failAndAbandon("the runtime's destructor returned while another stop() of the runtime waited for a running handler");
+  }
+  handlerReleased->store(true);
+  call.release();
+  REQUIRE(stopped.wait_for(kStopBound) == std::future_status::ready);
+  REQUIRE(destroyed.wait_for(kStopBound) == std::future_status::ready);
+  CHECK(stopped.get());
+  CHECK(destroyed.get());
+
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  REQUIRE(received.reply.answered);
+  CHECK(received.reply.status == 200U);
+  CHECK(received.reply.body == "the handler's answer");
+}
+
+TEST_CASE("http runtime: a handler's stop() made while another stop() waits for that handler returns at once, and the client gets the handler's answer", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  StopWitness witness;
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  const auto entered = std::make_shared<std::promise<void>>();
+  std::future<void> enteredSignal = entered->get_future();
+  std::promise<void> releaseHandler;
+  const std::shared_future<void> handlerReleased = releaseHandler.get_future().share();
+  const auto handlerStopReturned = std::make_shared<std::atomic<bool>>(false);
+  mcp_http::HttpServerRuntime *const stoppedRuntime = &httpRuntime;
+  installBesideWitness(httpRuntime,
+                       witness.server(),
+                       [entered, handlerReleased, handlerStopReturned, stoppedRuntime](const std::shared_ptr<const mcp_http::ServerRequest> & /*request*/,
+                                                                                       const mcp_http::HttpResumeFunction & /*resume*/) -> std::optional<mcp_http::ServerResponse>
+                       {
+                         entered->set_value();
+                         static_cast<void>(handlerReleased.wait_for(kStopBound));
+                         stoppedRuntime->stop();
+                         handlerStopReturned->store(true);
+                         return textResponse(200U, "the handler's answer");
+                       });
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(enteredSignal.wait_for(kWait) == std::future_status::ready);
+  REQUIRE(witness.send(httpRuntime.localPort()));
+  // The external stop() is the first; the handler's stop() comes while it waits for the handler.
+  std::future<bool> stopped = stopAfterAnswerAsync(httpRuntime, handlerStopReturned);
+  REQUIRE(witness.awaitCancelled());
+  releaseHandler.set_value();
+  if (stopped.wait_for(kStopBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("an external stop() that a handler's stop() came during did not return");
+  }
+  CHECK(stopped.get());
+
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  REQUIRE(received.reply.answered);
   CHECK(received.reply.status == 200U);
   CHECK(received.reply.body == "the handler's answer");
 }
@@ -2757,6 +2854,1560 @@ TEST_CASE("http runtime: a frame-holding handler that calls its resume twice has
   CHECK_FALSE(received.moreAfterAnswer);
   CHECK(received.reply.status == 200U);
   CHECK(received.reply.body == "first");
+}
+
+// --- start() during a stop, stop() on a dead runtime, a report on the only I/O thread ---------
+
+namespace
+{
+
+/// Waits (at most kWait) until a stop() of @p httpRuntime is under way.
+auto awaitStopUnderWay(const mcp_http::HttpServerRuntime &httpRuntime) -> bool
+{
+  const auto deadline = std::chrono::steady_clock::now() + kWait;
+  while (httpRuntime.isRunning())
+  {
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return false;
+    }
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+/// A POST to @p target whose connection stays open until the object is destroyed; it reads no
+/// answer.
+class OpenPost
+{
+public:
+  OpenPost(std::uint16_t port, const std::string &target)
+  {
+    stream_.expires_after(kClientTimeout);
+    stream_.connect({asio::ip::address_v4::loopback(), port});
+    beast_http::request<beast_http::string_body> request {beast_http::verb::post, target, 11};
+    request.set(beast_http::field::host, "127.0.0.1");
+    request.set(beast_http::field::content_type, "application/json");
+    request.body() = "{}";
+    request.prepare_payload();
+    beast_http::write(stream_, request);
+  }
+
+  ~OpenPost()
+  {
+    beast::error_code ignored;
+    static_cast<void>(stream_.socket().close(ignored));
+  }
+
+  OpenPost(const OpenPost &) = delete;
+  OpenPost(OpenPost &&) = delete;
+  auto operator=(const OpenPost &) -> OpenPost & = delete;
+  auto operator=(OpenPost &&) -> OpenPost & = delete;
+
+private:
+  asio::io_context ioContext_ {1};
+  beast::tcp_stream stream_ {ioContext_};
+};
+
+}  // namespace
+
+TEST_CASE("http runtime: start() from another thread while a stop() waits for a running handler returns once that stop has returned, and the runtime then serves",
+          "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const HeldHandlerCall call(false);
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  httpRuntime.setFrameHoldingDeferrableRequestHandler(call.answeringHandler());
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(call.awaitEntered());
+  const auto handlerReleased = std::make_shared<std::atomic<bool>>(false);
+  std::future<bool> stopped = stopAfterAnswerAsync(httpRuntime, handlerReleased);
+  REQUIRE(awaitStopUnderWay(httpRuntime));
+  std::future<bool> started = std::async(std::launch::async,
+                                         [&httpRuntime, handlerReleased]() -> bool
+                                         {
+                                           httpRuntime.start();
+                                           return handlerReleased->load();
+                                         });
+  const bool startReturnedWhileHeld = started.wait_for(kEarlyReturnWindow) == std::future_status::ready;
+  handlerReleased->store(true);
+  call.release();
+  if (stopped.wait_for(kStopBound) != std::future_status::ready || started.wait_for(kStopBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("the stop() or the start() made while it was in progress did not return");
+  }
+  CHECK_FALSE(startReturnedWhileHeld);
+  CHECK(stopped.get());
+  CHECK(started.get());
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  CHECK(reply.get().reply.body == "the handler's answer");
+
+  // The new run serves.
+  REQUIRE(httpRuntime.isRunning());
+  const Reply again = post(httpRuntime.localPort());
+  CHECK(again.answered);
+  CHECK(again.body == "the handler's answer");
+  httpRuntime.stop();
+  CHECK_FALSE(httpRuntime.isRunning());
+}
+
+TEST_CASE("http runtime: start() from a handler while a stop() waits for that handler throws std::logic_error", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  const auto entered = std::make_shared<std::promise<void>>();
+  std::future<void> enteredSignal = entered->get_future();
+  const auto foundStopUnderWay = std::make_shared<std::atomic<bool>>(false);
+  const auto startRefused = std::make_shared<std::atomic<bool>>(false);
+  mcp_http::HttpServerRuntime *const restarted = &httpRuntime;
+  httpRuntime.setFrameHoldingDeferrableRequestHandler(
+    [entered, foundStopUnderWay, startRefused, restarted](const std::shared_ptr<const mcp_http::ServerRequest> & /*request*/,
+                                                          const mcp_http::HttpResumeFunction & /*resume*/) -> std::optional<mcp_http::ServerResponse>
+    {
+      entered->set_value();
+      foundStopUnderWay->store(awaitStopUnderWay(*restarted));
+      try
+      {
+        restarted->start();
+      }
+      catch (const std::logic_error &)
+      {
+        startRefused->store(true);
+      }
+      return textResponse(200U, "the handler's answer");
+    });
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(enteredSignal.wait_for(kWait) == std::future_status::ready);
+  const auto unused = std::make_shared<std::atomic<bool>>(false);
+  std::future<bool> stopped = stopAfterAnswerAsync(httpRuntime, unused);
+  if (stopped.wait_for(kStopBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("the stop() did not return after the handler that called start() returned");
+  }
+  CHECK(foundStopUnderWay->load());
+  CHECK(startRefused->load());
+  CHECK_FALSE(httpRuntime.isRunning());
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  CHECK(reply.get().reply.body == "the handler's answer");
+}
+
+TEST_CASE("http runtime: stop() and the destructor on a runtime that was shut down return, release the port and end the requests in flight", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  auto owned = std::make_unique<mcp_http::HttpServerRuntime>(options);
+  const KeptResumes kept;
+  owned->setFrameHoldingDeferrableRequestHandler(kept.handler());
+  owned->start();
+  const std::uint16_t port = owned->localPort();
+
+  bool viaDestructor = false;
+  bool requestInFlight = false;
+  bool shutDownDuringStop = false;
+  SECTION("stop(), the runtime idle") {}
+  SECTION("the destructor, the runtime idle")
+  {
+    viaDestructor = true;
+  }
+  SECTION("stop(), a deferred request in flight when the runtime was shut down")
+  {
+    requestInFlight = true;
+  }
+  SECTION("the destructor, a deferred request in flight when the runtime was shut down")
+  {
+    viaDestructor = true;
+    requestInFlight = true;
+  }
+  SECTION("stop(), the runtime shut down while stop() waits for a deferred request in flight")
+  {
+    requestInFlight = true;
+    shutDownDuringStop = true;
+  }
+  std::future<Reply> reply;
+  if (requestInFlight)
+  {
+    reply = postAsync(port);
+    REQUIRE(kept.awaitOne());
+  }
+
+  std::future<void> stopped;
+  if (shutDownDuringStop)
+  {
+    stopped = std::async(std::launch::async, [&owned]() -> void { owned->stop(); });
+    REQUIRE(awaitStopUnderWay(*owned));
+    // stop() waits for the deferred request's answer.
+    REQUIRE(stopped.wait_for(kEarlyReturnWindow) == std::future_status::timeout);
+    runtime->shutdown();
+  }
+  else
+  {
+    runtime->shutdown();
+    stopped = std::async(std::launch::async,
+                         [&owned, viaDestructor]() -> void
+                         {
+                           if (viaDestructor)
+                           {
+                             owned.reset();
+                           }
+                           else
+                           {
+                             owned->stop();
+                           }
+                         });
+  }
+  if (stopped.wait_for(kWait) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("the runtime's stop() or destructor on a shut-down runtime did not return");
+  }
+  CHECK_FALSE(connectionAccepted(port));
+  if (owned != nullptr)
+  {
+    CHECK_FALSE(owned->isRunning());
+  }
+  if (requestInFlight)
+  {
+    // The connection of the request in flight ends without an answer: nothing answers it any more.
+    REQUIRE(reply.wait_for(kWait) == std::future_status::ready);
+    CHECK_FALSE(reply.get().answered);
+  }
+}
+
+// The runtime reports a deferred request's timeout on the I/O thread of the request's
+// connection, outside every handler frame. With a single I/O thread, the stop in progress needs
+// that thread to deliver the answer it waits for, so the reporter's stop() must not wait for it.
+TEST_CASE("http runtime: an error reporter on the runtime's only I/O thread that stops the runtime while another stop() waits for an answer returns, and the answer is delivered",
+          "[concurrency][gap]")
+{
+  mcp::runtime::RuntimeOptions runtimeConfig;
+  runtimeConfig.ioThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeConfig);
+  struct Reporter
+  {
+    std::atomic<mcp_http::HttpServerRuntime *> stopped {nullptr};
+    std::atomic<bool> armed {true};
+    std::atomic<bool> foundStopUnderWay {false};
+    std::promise<void> entered;
+    std::promise<void> returned;
+  };
+  const auto reporter = std::make_shared<Reporter>();
+  std::future<void> reporterEntered = reporter->entered.get_future();
+  std::future<void> reporterReturned = reporter->returned.get_future();
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  options.deferredRequestTimeout = std::chrono::milliseconds {1000};
+  options.errorReporter = [reporter](const mcp::sdk::ErrorEvent &event) -> void
+  {
+    if (event.message().find("deferredRequestTimeout") == std::string_view::npos || !reporter->armed.exchange(false))
+    {
+      return;
+    }
+    reporter->foundStopUnderWay.store(awaitStopUnderWay(*reporter->stopped.load()));
+    reporter->entered.set_value();
+    reporter->stopped.load()->stop();
+    reporter->returned.set_value();
+  };
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  reporter->stopped.store(&httpRuntime);
+  // "/never" keeps its resume and is answered by its timeout; every other request is held and
+  // answered through its resume when the case says so.
+  const KeptResumes never;
+  const HeldHandlerCall held(false);
+  httpRuntime.setFrameHoldingDeferrableRequestHandler(
+    [neverAnswered = never.handler(), heldAnswer = held.deferringHandler()](const std::shared_ptr<const mcp_http::ServerRequest> &request,
+                                                                            const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>
+    {
+      if (request->path == "/never")
+      {
+        return neverAnswered(request, resume);
+      }
+      return heldAnswer(request, resume);
+    });
+  httpRuntime.start();
+
+  const OpenPost neverPost(httpRuntime.localPort(), "/never");
+  REQUIRE(never.awaitOne());
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(held.awaitEntered());
+  const auto answerGiven = std::make_shared<std::atomic<bool>>(false);
+  std::future<bool> stopped = stopAfterAnswerAsync(httpRuntime, answerGiven);
+  const bool reported = reporterEntered.wait_for(kWait) == std::future_status::ready;
+  held.release();
+  const bool deferred = held.awaitDeferred();
+  answerGiven->store(true);
+  held.answer();
+  if (stopped.wait_for(kStopBound) != std::future_status::ready || reporterReturned.wait_for(kStopBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("the external stop() and the stop() of the error reporter on the I/O thread did not both return");
+  }
+  REQUIRE(reported);
+  REQUIRE(deferred);
+  CHECK(reporter->foundStopUnderWay.load());
+  CHECK(stopped.get());
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  REQUIRE(received.reply.answered);
+  CHECK(received.reply.status == 200U);
+  CHECK(received.reply.body == "the handler's answer");
+}
+
+// A thread of the application may release the last reference to a connection - here the body
+// of a continuation that the hop kept - after every other owner of the runtime let go of it.
+// The runtime then goes with that release, on that thread, and every Asio object of the
+// connection has to be gone before it.
+TEST_CASE("http runtime: a connection released last on a thread of the application, after every other owner of its runtime, releases the runtime after its own Asio objects",
+          "[concurrency][gap]")
+{
+  std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const std::weak_ptr<mcp::runtime::Runtime> runtimeAlive = runtime;
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  options.deferredRequestTimeout = std::chrono::milliseconds {300};
+  auto httpRuntime = std::make_unique<mcp_http::HttpServerRuntime>(options);
+  options.runtime.reset();
+  const KeptResumes kept;
+  httpRuntime->setDeferrableRequestHandler(kept.handler());
+  // The hop keeps the body it is handed instead of running it; the body holds the connection.
+  struct KeptBody
+  {
+    std::mutex mutex;
+    std::condition_variable arrived;
+    std::function<void()> body;
+  };
+  const auto keptBody = std::make_shared<KeptBody>();
+  httpRuntime->setGuardedSecondPassHop(
+    [keptBody](std::function<void()> body) -> void
+    {
+      {
+        const std::scoped_lock lock(keptBody->mutex);
+        keptBody->body = std::move(body);
+      }
+      keptBody->arrived.notify_all();
+    });
+  httpRuntime->start();
+
+  std::future<Reply> reply = postAsync(httpRuntime->localPort());
+  REQUIRE(kept.awaitOne());
+  kept.take()([]() -> mcp_http::ServerResponse { return textResponse(200U, "never delivered"); });
+  {
+    std::unique_lock<std::mutex> lock(keptBody->mutex);
+    REQUIRE(keptBody->arrived.wait_for(lock, kWait, [&keptBody]() -> bool { return static_cast<bool>(keptBody->body); }));
+  }
+  // The deadline answers the request; the connection then ends, held only by the kept body.
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  CHECK(reply.get().status == 503U);
+  httpRuntime->stop();
+  httpRuntime.reset();
+  runtime.reset();
+  REQUIRE_FALSE(runtimeAlive.expired());
+  // The connection's cancelled operations finish on the runtime's threads shortly after stop()
+  // has returned, and hold the runtime until then: wait until the kept body is its last owner.
+  const auto settled = std::chrono::steady_clock::now() + kWait;
+  while (runtimeAlive.use_count() > 1 && std::chrono::steady_clock::now() < settled)
+  {
+    std::this_thread::yield();
+  }
+
+  std::function<void()> lastReference;
+  {
+    const std::scoped_lock lock(keptBody->mutex);
+    lastReference.swap(keptBody->body);
+  }
+  lastReference = nullptr;
+  const auto gone = std::chrono::steady_clock::now() + kWait;
+  while (!runtimeAlive.expired() && std::chrono::steady_clock::now() < gone)
+  {
+    std::this_thread::yield();
+  }
+  CHECK(runtimeAlive.expired());
+}
+
+// --- a runtime shut down under a stop, the release of its connections, restarts ---------------
+
+namespace
+{
+
+/// Waits (at most kWait) until @p runtime is shut down.
+auto awaitShutDown(const mcp::runtime::Runtime &runtime) -> bool
+{
+  const auto deadline = std::chrono::steady_clock::now() + kWait;
+  while (!runtime.isShutdown())
+  {
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return false;
+    }
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+/// A task on the I/O executor of a runtime with one I/O thread that keeps that thread until
+/// release() (at most kStopBound): what is queued on the thread meanwhile runs afterwards, in
+/// its order.
+class IoThreadBlock
+{
+public:
+  explicit IoThreadBlock(const std::shared_ptr<mcp::runtime::Runtime> &runtime)
+  {
+    asio::post(runtime->ioExecutor(),
+               [state = state_]() -> void
+               {
+                 std::unique_lock<std::mutex> lock(state->mutex);
+                 state->entered = true;
+                 state->changed.notify_all();
+                 static_cast<void>(state->changed.wait_for(lock, kStopBound, [&state]() -> bool { return state->released; }));
+               });
+  }
+
+  ~IoThreadBlock() { release(); }
+
+  IoThreadBlock(const IoThreadBlock &) = delete;
+  IoThreadBlock(IoThreadBlock &&) = delete;
+  auto operator=(const IoThreadBlock &) -> IoThreadBlock & = delete;
+  auto operator=(IoThreadBlock &&) -> IoThreadBlock & = delete;
+
+  /// Waits (at most kWait) until the I/O thread runs the task.
+  [[nodiscard]] auto awaitEntered() const -> bool
+  {
+    std::unique_lock<std::mutex> lock(state_->mutex);
+    return state_->changed.wait_for(lock, kWait, [this]() -> bool { return state_->entered; });
+  }
+
+  auto release() const -> void
+  {
+    {
+      const std::scoped_lock lock(state_->mutex);
+      state_->released = true;
+    }
+    state_->changed.notify_all();
+  }
+
+private:
+  struct State
+  {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool entered = false;
+    bool released = false;
+  };
+
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
+/// A connection to @p port on @p context.
+auto connectTo(asio::io_context &context, std::uint16_t port) -> std::unique_ptr<beast::tcp_stream>
+{
+  auto connection = std::make_unique<beast::tcp_stream>(context);
+  connection->expires_after(kClientTimeout);
+  connection->connect({asio::ip::address_v4::loopback(), port});
+  return connection;
+}
+
+auto writePost(beast::tcp_stream &connection, const std::string &target) -> void
+{
+  beast_http::request<beast_http::string_body> request {beast_http::verb::post, target, 11};
+  request.set(beast_http::field::host, "127.0.0.1");
+  request.set(beast_http::field::content_type, "application/json");
+  request.body() = "{}";
+  request.prepare_payload();
+  beast_http::write(connection, request);
+}
+
+/// The answer @p connection receives, or nothing when it ends without one.
+auto readReply(beast::tcp_stream &connection) -> Reply
+{
+  Reply reply;
+  beast::flat_buffer buffer;
+  beast_http::response<beast_http::string_body> response;
+  beast::error_code error;
+  connection.expires_after(kClientTimeout);
+  beast_http::read(connection, buffer, response, error);
+  if (!error)
+  {
+    reply.answered = true;
+    reply.status = response.result_int();
+    reply.body = response.body();
+  }
+  return reply;
+}
+
+constexpr std::string_view kWitnessTarget = "/witness";
+
+/// Answers a request for kWitnessTarget at once with 200 "witness", counts every other one in
+/// @p handled and answers it with 200 "served".
+auto countingHandler(const std::shared_ptr<std::atomic<std::size_t>> &handled) -> mcp_http::HttpRequestHandler
+{
+  return [handled](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+  {
+    if (request.path == kWitnessTarget)
+    {
+      return textResponse(200U, "witness");
+    }
+    handled->fetch_add(1U);
+    return textResponse(200U, "served");
+  };
+}
+
+}  // namespace
+
+// Work unrelated to the server on a handler thread of its runtime - neither a handler of the
+// server nor an I/O thread - may stop or start the server while another stop() is under way,
+// and then waits for that stop(). Once the runtime is shut down, that stop() waits until the
+// runtime's threads are joined, this one among them, so the call on it must not wait for it.
+TEST_CASE(
+  "http runtime: a stop() or start() that unrelated work on a handler thread of the runtime makes while another stop() waits returns once the runtime is shut down, "
+  "and the other stop() and the shutdown return",
+  "[concurrency][gap]")
+{
+  bool viaStart = false;
+  SECTION("stop()") {}
+  SECTION("start(), which throws std::runtime_error")
+  {
+    viaStart = true;
+  }
+  mcp::runtime::RuntimeOptions runtimeConfig;
+  runtimeConfig.handlerThreads = 4;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeConfig);
+  const HeldHandlerCall call(false);
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  httpRuntime.setFrameHoldingDeferrableRequestHandler(call.answeringHandler());
+  httpRuntime.start();
+  const std::uint16_t port = httpRuntime.localPort();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(port);
+  REQUIRE(call.awaitEntered());
+  // The stop() that ends the run waits for the running handler.
+  const auto unused = std::make_shared<std::atomic<bool>>(false);
+  std::future<bool> stopped = stopAfterAnswerAsync(httpRuntime, unused);
+  REQUIRE(awaitStopUnderWay(httpRuntime));
+
+  enum class Outcome : std::uint8_t
+  {
+    kReturned,
+    kRuntimeError,
+    kOtherError,
+  };
+  struct Unrelated
+  {
+    std::promise<void> entered;
+    std::promise<Outcome> outcome;
+  };
+  const auto unrelated = std::make_shared<Unrelated>();
+  std::future<void> unrelatedEntered = unrelated->entered.get_future();
+  std::future<Outcome> unrelatedOutcome = unrelated->outcome.get_future();
+  mcp_http::HttpServerRuntime *const target = &httpRuntime;
+  asio::post(runtime->handlerExecutor(),
+             [target, unrelated, viaStart]() -> void
+             {
+               unrelated->entered.set_value();
+               Outcome outcome = Outcome::kReturned;
+               try
+               {
+                 if (viaStart)
+                 {
+                   target->start();
+                 }
+                 else
+                 {
+                   target->stop();
+                 }
+               }
+               catch (const std::runtime_error &)
+               {
+                 outcome = Outcome::kRuntimeError;
+               }
+               catch (...)
+               {
+                 outcome = Outcome::kOtherError;
+               }
+               unrelated->outcome.set_value(outcome);
+             });
+  REQUIRE(unrelatedEntered.wait_for(kWait) == std::future_status::ready);
+  // The call waits for the stop() under way, which waits for the handler.
+  const bool returnedWhileHeld = unrelatedOutcome.wait_for(kEarlyReturnWindow) == std::future_status::ready;
+  // The application shuts the runtime down; the shutdown joins the runtime's threads, the one
+  // of the unrelated work among them.
+  std::future<void> shutDown = std::async(std::launch::async, [runtime]() -> void { runtime->shutdown(); });
+  REQUIRE(awaitShutDown(*runtime));
+  call.release();
+  if (stopped.wait_for(kStopBound) != std::future_status::ready || shutDown.wait_for(kStopBound) != std::future_status::ready
+      || unrelatedOutcome.wait_for(kStopBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("the stop(), the shutdown and the call of the unrelated work on the runtime's thread did not all return");
+  }
+  CHECK_FALSE(returnedWhileHeld);
+  CHECK(unrelatedOutcome.get() == (viaStart ? Outcome::kRuntimeError : Outcome::kReturned));
+  CHECK_FALSE(httpRuntime.isRunning());
+  CHECK_FALSE(connectionAccepted(port));
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  CHECK_FALSE(reply.get().reply.answered);
+}
+
+// After the shutdown of the runtime has begun, one of its threads may still be on its way to a
+// frame-holding deferral's continuation: here the hop holds it. stop() returns only once the
+// shutdown has joined that thread, so the continuation, application code, does not run after
+// stop() returned.
+TEST_CASE("http runtime: stop() on a runtime whose shutdown joins a thread on its way to a frame-holding deferral's continuation returns only after that continuation ran",
+          "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  const KeptResumes kept;
+  httpRuntime.setFrameHoldingDeferrableRequestHandler(kept.handler());
+  const cm_support::HeldHopBodies hop({{1U, kStopBound}});
+  hop.installHop(httpRuntime);
+  httpRuntime.start();
+
+  std::future<Reply> reply = postAsync(httpRuntime.localPort());
+  REQUIRE(kept.awaitOne());
+  const auto stopReturned = std::make_shared<std::atomic<bool>>(false);
+  const auto ran = std::make_shared<std::atomic<bool>>(false);
+  const auto ranAfterStopReturned = std::make_shared<std::atomic<bool>>(false);
+  kept.take()(
+    [stopReturned, ran, ranAfterStopReturned]() -> mcp_http::ServerResponse
+    {
+      ranAfterStopReturned->store(stopReturned->load());
+      ran->store(true);
+      return textResponse(200U, "the continuation's answer");
+    });
+  REQUIRE(hop.awaitArrived(1U, kWait));
+
+  std::future<void> shutDown = std::async(std::launch::async, [runtime]() -> void { runtime->shutdown(); });
+  REQUIRE(awaitShutDown(*runtime));
+  std::future<void> stopped = std::async(std::launch::async,
+                                         [&httpRuntime, stopReturned]() -> void
+                                         {
+                                           httpRuntime.stop();
+                                           stopReturned->store(true);
+                                         });
+  const bool stopReturnedWhileHeld = stopped.wait_for(kEarlyReturnWindow) == std::future_status::ready;
+  hop.release(1U);
+  if (stopped.wait_for(kStopBound) != std::future_status::ready || shutDown.wait_for(kStopBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("the stop() or the shutdown did not return after the continuation was let go");
+  }
+  CHECK_FALSE(stopReturnedWhileHeld);
+  CHECK(ran->load());
+  CHECK_FALSE(ranAfterStopReturned->load());
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  CHECK_FALSE(reply.get().answered);
+}
+
+// A connection of a runtime that is shut down stays parked in the runtime's context, which
+// nothing runs any more. Once the server is stopped and every handle released, the runtime goes,
+// and with its context the connection, and every descriptor they held is closed. A deferred
+// request resumed after the shutdown, with a continuation that holds the runtime, leaves
+// nothing queued in that context.
+TEST_CASE("http runtime: a runtime shut down while a connection is open goes, with its descriptors, once the server is stopped and every handle is released", "[concurrency][gap]")
+{
+  const std::optional<std::vector<int>> descriptorsBefore = cm_support::processOpenDescriptors();
+  if (!descriptorsBefore.has_value())
+  {
+    SKIP("the open descriptors of the process are not listed on this platform");
+  }
+  bool deferredRequest = false;
+  bool resumedAfterShutdown = false;
+  SECTION("an idle connection") {}
+  SECTION("a connection whose request a frame-holding handler deferred")
+  {
+    deferredRequest = true;
+  }
+  SECTION("a connection whose deferred request is resumed after the shutdown with a continuation that holds the runtime")
+  {
+    deferredRequest = true;
+    resumedAfterShutdown = true;
+  }
+  std::weak_ptr<mcp::runtime::Runtime> runtimeAlive;
+  {
+    std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+    runtimeAlive = runtime;
+    mcp_http::HttpServerOptions options = runtimeOptions();
+    options.runtime = runtime;
+    auto httpRuntime = std::make_unique<mcp_http::HttpServerRuntime>(options);
+    options.runtime.reset();
+    const KeptResumes kept;
+    httpRuntime->setFrameHoldingDeferrableRequestHandler(
+      [deferring = kept.handler()](const std::shared_ptr<const mcp_http::ServerRequest> &request,
+                                   const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>
+      {
+        if (request->path == kWitnessTarget)
+        {
+          return textResponse(200U, "witness");
+        }
+        return deferring(request, resume);
+      });
+    httpRuntime->start();
+    const std::uint16_t port = httpRuntime->localPort();
+
+    asio::io_context clientContext {1};
+    const std::unique_ptr<beast::tcp_stream> connection = connectTo(clientContext, port);
+    if (deferredRequest)
+    {
+      writePost(*connection, "/mcp");
+      REQUIRE(kept.awaitOne());
+    }
+    else
+    {
+      // The server accepts its connections in order: once a later one is answered, this one is
+      // accepted.
+      REQUIRE(post(port, "{}", std::nullopt, std::string(kWitnessTarget)).answered);
+    }
+    runtime->shutdown();
+    if (resumedAfterShutdown)
+    {
+      kept.take()([runtime]() -> mcp_http::ServerResponse { return textResponse(200U, "after the shutdown"); });
+    }
+    httpRuntime->stop();
+    httpRuntime.reset();
+    runtime.reset();
+  }
+  CHECK(runtimeAlive.expired());
+  CHECK(cm_support::descriptorsOpenedSince(*descriptorsBefore).empty());
+}
+
+// With one I/O thread kept busy, the reactor run between two tasks on it accepts a connection
+// for the run, and the accept's completion is queued behind the second task (a reactor that
+// performs an operation in the run that reads its event, as kqueue does). The run is stopped and
+// the server started again before that completion runs: it belongs to the earlier run, so it
+// neither serves the connection in the new run nor arms another accept there.
+TEST_CASE("http runtime: a connection accepted for a run whose accept completes after a restart is dropped, and the new run serves", "[concurrency][gap]")
+{
+#if defined(_WIN32)
+  SKIP("the order this case builds needs a readiness reactor; a completion port delivers the accept before the second task");
+#endif
+  mcp::runtime::RuntimeOptions runtimeConfig;
+  runtimeConfig.ioThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeConfig);
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  const auto handled = std::make_shared<std::atomic<std::size_t>>(0U);
+  httpRuntime.setRequestHandler(countingHandler(handled));
+  httpRuntime.start();
+
+  asio::io_context clientContext {1};
+  std::unique_ptr<beast::tcp_stream> connection;
+  {
+    const IoThreadBlock first(runtime);
+    REQUIRE(first.awaitEntered());
+    connection = connectTo(clientContext, httpRuntime.localPort());
+    writePost(*connection, "/mcp");
+    const IoThreadBlock second(runtime);
+    first.release();
+    REQUIRE(second.awaitEntered());
+    httpRuntime.stop();
+    httpRuntime.start();
+  }
+  const Reply earlier = readReply(*connection);
+  CHECK_FALSE(earlier.answered);
+  CHECK(handled->load() == 0U);
+
+  const Reply again = post(httpRuntime.localPort());
+  CHECK(again.answered);
+  CHECK(again.body == "served");
+  CHECK(handled->load() == 1U);
+  httpRuntime.stop();
+}
+
+// With one I/O thread kept busy, the reactor run between two tasks on it finds the request of a
+// connection the first run accepted, and what reads it is queued behind the second task. The
+// run is stopped and the server started again before that runs: the request belongs to the
+// earlier run, whose handlers stopped with it, so it runs no handler in the new run and is
+// answered that the server is shutting down.
+TEST_CASE("http runtime: a request that a connection of an earlier run delivers after a restart runs no handler and is answered 503", "[concurrency][gap]")
+{
+#if defined(_WIN32)
+  SKIP("the order this case builds needs a readiness reactor; a completion port delivers the request before the second task");
+#endif
+  mcp::runtime::RuntimeOptions runtimeConfig;
+  runtimeConfig.ioThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeConfig);
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  const auto handled = std::make_shared<std::atomic<std::size_t>>(0U);
+  httpRuntime.setRequestHandler(countingHandler(handled));
+  httpRuntime.start();
+  const std::uint16_t port = httpRuntime.localPort();
+
+  asio::io_context clientContext {1};
+  const std::unique_ptr<beast::tcp_stream> connection = connectTo(clientContext, port);
+  // The server accepts its connections in order: once a later one is answered, this one is
+  // accepted and waits for its request.
+  REQUIRE(post(port, "{}", std::nullopt, std::string(kWitnessTarget)).answered);
+  {
+    const IoThreadBlock first(runtime);
+    REQUIRE(first.awaitEntered());
+    writePost(*connection, "/mcp");
+    const IoThreadBlock second(runtime);
+    first.release();
+    REQUIRE(second.awaitEntered());
+    httpRuntime.stop();
+    httpRuntime.start();
+  }
+  const Reply earlier = readReply(*connection);
+  CHECK(handled->load() == 0U);
+  REQUIRE(earlier.answered);
+  CHECK(earlier.status == 503U);
+
+  const Reply again = post(httpRuntime.localPort());
+  CHECK(again.answered);
+  CHECK(again.body == "served");
+  CHECK(handled->load() == 1U);
+  httpRuntime.stop();
+}
+
+// --- work of a connection that a shut-down runtime runs no more ------------------------------
+
+// A continuation handed to a deferred request just before its runtime shuts down is queued for
+// the strand of the request's connection, behind work that holds the runtime's only I/O thread,
+// and the shutdown comes before that strand runs. Nothing runs that strand any more. The
+// continuation holds the runtime, as the runner's continuation holds its servers and with them
+// their runtime: the shutdown lets go of it, so the runtime goes once every handle is released.
+TEST_CASE("http runtime: a continuation queued for a connection when its runtime shuts down does not keep the runtime once every handle is released", "[concurrency][gap]")
+{
+  std::weak_ptr<mcp::runtime::Runtime> runtimeAlive;
+  {
+    mcp::runtime::RuntimeOptions runtimeConfig;
+    runtimeConfig.ioThreads = 1;
+    std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeConfig);
+    runtimeAlive = runtime;
+    mcp_http::HttpServerOptions options = runtimeOptions();
+    options.runtime = runtime;
+    auto httpRuntime = std::make_unique<mcp_http::HttpServerRuntime>(options);
+    options.runtime.reset();
+    const KeptResumes kept;
+    httpRuntime->setDeferrableRequestHandler(kept.handler());
+    httpRuntime->start();
+
+    std::future<Reply> reply = postAsync(httpRuntime->localPort());
+    REQUIRE(kept.awaitOne());
+    std::future<void> shutDown;
+    {
+      const IoThreadBlock block(runtime);
+      REQUIRE(block.awaitEntered());
+      kept.take()([runtime]() -> mcp_http::ServerResponse { return textResponse(200U, "never delivered"); });
+      shutDown = std::async(std::launch::async, [runtime]() -> void { runtime->shutdown(); });
+      REQUIRE(awaitShutDown(*runtime));
+    }
+    REQUIRE(shutDown.wait_for(kStopBound) == std::future_status::ready);
+    shutDown = {};
+    httpRuntime->stop();
+    httpRuntime.reset();
+    runtime.reset();
+    REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+    CHECK_FALSE(reply.get().answered);
+  }
+  // The runtime's threads are joined; whatever still holds it goes with the last handle.
+  const auto gone = std::chrono::steady_clock::now() + kWait;
+  while (!runtimeAlive.expired() && std::chrono::steady_clock::now() < gone)
+  {
+    std::this_thread::yield();
+  }
+  CHECK(runtimeAlive.expired());
+}
+
+namespace
+{
+
+/// Holds the last reference to an HttpServerRuntime and records the thread that destroys it, right
+/// before the server goes.
+class LastServerReference
+{
+public:
+  LastServerReference(std::shared_ptr<mcp_http::HttpServerRuntime> server, std::shared_ptr<std::atomic<std::thread::id>> destroyedOn)
+    : server_(std::move(server))
+    , destroyedOn_(std::move(destroyedOn))
+  {
+  }
+
+  ~LastServerReference()
+  {
+    destroyedOn_->store(std::this_thread::get_id());
+    server_.reset();
+  }
+
+  LastServerReference(const LastServerReference &) = delete;
+  LastServerReference(LastServerReference &&) = delete;
+  auto operator=(const LastServerReference &) -> LastServerReference & = delete;
+  auto operator=(LastServerReference &&) -> LastServerReference & = delete;
+
+private:
+  std::shared_ptr<mcp_http::HttpServerRuntime> server_;
+  std::shared_ptr<std::atomic<std::thread::id>> destroyedOn_;
+};
+
+}  // namespace
+
+// The shutdown of a runtime with threads, called on a thread of the application, destroys there
+// the work still queued for a connection's strand. Here that work holds the last reference to the
+// HttpServerRuntime, whose first stop() waits on another thread for the answer of a frame-holding
+// deferral: the server's destructor stops it inside the shutdown, while that first stop(), once it
+// finds the runtime shut down, waits for the shutdown. The destructor's stop() does not wait for
+// the first one: the shutdown and the first stop() return, and the request ends without an answer.
+TEST_CASE("http runtime: a server destroyed inside its runtime's shutdown while its first stop() waits on another thread returns, and so do the shutdown and that stop()",
+          "[concurrency][gap]")
+{
+  mcp::runtime::RuntimeOptions runtimeConfig;
+  runtimeConfig.ioThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeConfig);
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  auto httpRuntime = std::make_shared<mcp_http::HttpServerRuntime>(options);
+  options.runtime.reset();
+  const KeptResumes kept;
+  httpRuntime->setFrameHoldingDeferrableRequestHandler(kept.handler());
+  httpRuntime->start();
+  std::future<Reply> reply = postAsync(httpRuntime->localPort());
+  REQUIRE(kept.awaitOne());
+
+  mcp_http::HttpServerRuntime *const server = httpRuntime.get();
+  const auto destroyedOn = std::make_shared<std::atomic<std::thread::id>>();
+  auto lastReference = std::make_shared<LastServerReference>(std::move(httpRuntime), destroyedOn);
+  const IoThreadBlock block(runtime);
+  REQUIRE(block.awaitEntered());
+  // Queued for the connection's strand behind the block: the continuation holds the server.
+  kept.take()([lastReference = std::move(lastReference)]() -> mcp_http::ServerResponse { return textResponse(200U, "never delivered"); });
+
+  // The first stop(): it waits for the answer the frame-holding deferral promised.
+  std::future<void> stopped = std::async(std::launch::async, [server]() -> void { server->stop(); });
+  const auto stopBegun = std::chrono::steady_clock::now() + kWait;
+  while (server->isRunning() && std::chrono::steady_clock::now() < stopBegun)
+  {
+    std::this_thread::yield();
+  }
+  REQUIRE_FALSE(server->isRunning());
+
+  // The thread stays alive until the case ends: a thread that destroyed the server carries its id
+  // only if it is that thread (see cm_support::ParkedThread).
+  const cm_support::ParkedThread shutdown([runtime]() -> void { runtime->shutdown(); });
+  // The I/O thread goes on once the server's destruction began: the runtime's context is stopped
+  // by then, so the strand never runs the continuation, and the shutdown joins the thread.
+  const auto destroyedBound = std::chrono::steady_clock::now() + kWait;
+  while (destroyedOn->load() == std::thread::id {} && std::chrono::steady_clock::now() < destroyedBound)
+  {
+    std::this_thread::yield();
+  }
+  block.release();
+  if (!shutdown.returnedWithin(kStopBound) || stopped.wait_for(kStopBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("the shutdown, or the first stop(), did not return");
+  }
+
+  CHECK(destroyedOn->load() == shutdown.id());
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  CHECK_FALSE(reply.get().answered);
+}
+
+namespace
+{
+
+/// An application's io_context and the one thread that runs it, the executors of an adopted
+/// runtime: stopped and joined when destroyed, and the context with them. Declare it before what
+/// uses its executors.
+class ApplicationContext
+{
+public:
+  ApplicationContext()
+    : thread_(
+        [this]() -> void
+        {
+          static_cast<void>(context_.run());
+          runReturned_.set_value();
+        })
+  {
+  }
+
+  ~ApplicationContext()
+  {
+    work_.reset();
+    context_.stop();
+    thread_.join();
+  }
+
+  ApplicationContext(const ApplicationContext &) = delete;
+  ApplicationContext(ApplicationContext &&) = delete;
+  auto operator=(const ApplicationContext &) -> ApplicationContext & = delete;
+  auto operator=(ApplicationContext &&) -> ApplicationContext & = delete;
+
+  [[nodiscard]] auto executor() -> asio::any_io_executor { return context_.get_executor(); }
+
+  /// Stops the context as the application does: its thread leaves run() once the handler it runs
+  /// returns, and what is queued after the stop stays queued. What was queued before it may still
+  /// run first: a completion port (Windows) delivers the stop behind the packets queued before it.
+  auto stop() -> void { context_.stop(); }
+
+  /// Waits (at most kWait) until the thread left run().
+  [[nodiscard]] auto awaitRunReturned() const -> bool { return runReturnedSeen_.wait_for(kWait) == std::future_status::ready; }
+
+  /// Waits (at most kWait) until the thread ran what is queued on the context, also what the
+  /// handler it runs now queues before it returns: a task posted from a task queued now is queued
+  /// behind all of that.
+  [[nodiscard]] auto awaitQueuedWorkRan() -> bool
+  {
+    const auto ran = std::make_shared<std::promise<void>>();
+    std::future<void> ranSeen = ran->get_future();
+    asio::io_context &context = context_;
+    asio::post(context, [&context, ran]() -> void { asio::post(context, [ran]() -> void { ran->set_value(); }); });
+    return ranSeen.wait_for(kWait) == std::future_status::ready;
+  }
+
+private:
+  asio::io_context context_ {1};
+  asio::executor_work_guard<asio::io_context::executor_type> work_ {context_.get_executor()};
+  std::promise<void> runReturned_;
+  std::shared_future<void> runReturnedSeen_ {runReturned_.get_future().share()};
+  std::thread thread_;
+};
+
+/// What a client of postBounded() saw.
+struct BoundedReply
+{
+  bool answered = false;
+  std::string body;
+  /// The server ended the connection: before an answer, or after it while the client read on.
+  bool closedByServer = false;
+  /// The client's own limit ended the exchange.
+  bool timedOut = false;
+};
+
+/// What a client of postBounded() does once it has the answer.
+enum class AfterAnswer : std::uint8_t
+{
+  kDone,
+  /// Reads on until the server ends the connection.
+  kReadUntilClosed,
+};
+
+/// A POST on a thread of its own whose exchange ends at the latest after @p limit, so a
+/// connection the server never ends does not hang the case.
+auto postBounded(std::uint16_t port, std::chrono::seconds limit, AfterAnswer afterAnswer) -> std::future<BoundedReply>
+{
+  return std::async(std::launch::async,
+                    [port, limit, afterAnswer]() -> BoundedReply
+                    {
+                      BoundedReply reply;
+                      asio::io_context ioContext {1};
+                      beast::tcp_stream stream {ioContext};
+                      beast::flat_buffer buffer;
+                      beast_http::request<beast_http::string_body> request {beast_http::verb::post, "/mcp", 11};
+                      request.set(beast_http::field::host, "127.0.0.1");
+                      request.set(beast_http::field::content_type, "application/json");
+                      request.body() = "{}";
+                      request.prepare_payload();
+                      beast_http::response<beast_http::string_body> response;
+                      std::array<char, 64> rest {};
+                      const auto ended = [&reply](const beast::error_code &error) -> void
+                      {
+                        reply.timedOut = error == beast::error::timeout;
+                        reply.closedByServer = !reply.timedOut;
+                      };
+                      std::function<void(beast::error_code, std::size_t)> readOn;
+                      readOn = [&stream, &rest, &readOn, &ended](beast::error_code error, std::size_t) -> void
+                      {
+                        if (error)
+                        {
+                          ended(error);
+                          return;
+                        }
+                        stream.async_read_some(asio::buffer(rest), readOn);
+                      };
+                      const auto onRead = [&](beast::error_code error, std::size_t) -> void
+                      {
+                        if (error)
+                        {
+                          ended(error);
+                          return;
+                        }
+                        reply.answered = true;
+                        reply.body = response.body();
+                        if (afterAnswer == AfterAnswer::kReadUntilClosed)
+                        {
+                          stream.async_read_some(asio::buffer(rest), readOn);
+                        }
+                      };
+                      const auto onWritten = [&](beast::error_code error, std::size_t) -> void
+                      {
+                        if (error)
+                        {
+                          ended(error);
+                          return;
+                        }
+                        beast_http::async_read(stream, buffer, response, onRead);
+                      };
+                      stream.expires_after(limit);
+                      stream.async_connect(asio::ip::tcp::endpoint {asio::ip::address_v4::loopback(), port},
+                                           [&](beast::error_code error) -> void
+                                           {
+                                             if (error)
+                                             {
+                                               ended(error);
+                                               return;
+                                             }
+                                             beast_http::async_write(stream, request, onWritten);
+                                           });
+                      static_cast<void>(ioContext.run());
+                      return reply;
+                    });
+}
+
+/// A step that waits until the case lets it go on: entered() is set when it waits, released()
+/// is what it waits for.
+struct HeldStep
+{
+  std::promise<void> entered;
+  std::future<void> enteredSeen {entered.get_future()};
+  std::promise<void> release;
+  std::shared_future<void> released {release.get_future().share()};
+  std::promise<void> returned;
+  std::future<void> returnedSeen {returned.get_future()};
+};
+
+}  // namespace
+
+// On a runtime that is shut down nothing runs a connection's strand any more, except a thread
+// that was running it already: a thread of the application for an adopted runtime, whose
+// shutdown joins no thread, or another thread of the runtime when the stop() runs on one of the
+// runtime's own threads, where the shutdown joins none. The stop() leaves the connection to that
+// thread instead of shutting it down under the handler it runs: here a deferred request's
+// continuation, run on the connection's strand (no hop is installed), which answers the request
+// after the stop() returned. The connection goes with its context at the latest: the
+// application's io_context, or the context of the runtime with threads, which goes with the
+// runtime object.
+TEST_CASE("http runtime: stop() on a shut-down runtime leaves a connection whose strand another thread still runs to that thread, and the request gets its answer",
+          "[concurrency][gap]")
+{
+  bool adopted = false;
+  SECTION("an adopted runtime, the strand on the application's thread")
+  {
+    adopted = true;
+  }
+  SECTION("a runtime with threads, the stop() on another of its threads") {}
+
+  std::optional<ApplicationContext> application;
+  std::shared_ptr<mcp::runtime::Runtime> runtime;
+  if (adopted)
+  {
+    application.emplace();
+    runtime = mcp::runtime::Runtime::adopt(application->executor(), application->executor(), application->executor());
+  }
+  else
+  {
+    runtime = mcp::runtime::Runtime::create();
+  }
+  const std::weak_ptr<mcp::runtime::Runtime> runtimeAlive = runtime;
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  auto httpRuntime = std::make_unique<mcp_http::HttpServerRuntime>(options);
+  options.runtime.reset();
+  const KeptResumes kept;
+  httpRuntime->setDeferrableRequestHandler(kept.handler());
+  httpRuntime->start();
+
+  std::future<BoundedReply> reply = postBounded(httpRuntime->localPort(), kClientTimeout, AfterAnswer::kReadUntilClosed);
+  REQUIRE(kept.awaitOne());
+  // The runtime with threads: work on one of its handler threads stops the server once told.
+  const auto stopper = std::make_shared<HeldStep>();
+  mcp_http::HttpServerRuntime *const target = httpRuntime.get();
+  if (!adopted)
+  {
+    asio::post(runtime->handlerExecutor(),
+               [stopper, target]() -> void
+               {
+                 stopper->entered.set_value();
+                 static_cast<void>(stopper->released.wait_for(kStopBound));
+                 target->stop();
+                 stopper->returned.set_value();
+               });
+    REQUIRE(stopper->enteredSeen.wait_for(kWait) == std::future_status::ready);
+  }
+  const auto continuation = std::make_shared<HeldStep>();
+  kept.take()(
+    [continuation]() -> mcp_http::ServerResponse
+    {
+      continuation->entered.set_value();
+      static_cast<void>(continuation->released.wait_for(kStopBound));
+      return textResponse(200U, "the continuation's answer");
+    });
+  REQUIRE(continuation->enteredSeen.wait_for(kWait) == std::future_status::ready);
+
+  std::future<void> shutDown;
+  std::future<void> stopped;
+  bool stopReturned = false;
+  if (adopted)
+  {
+    runtime->shutdown();
+    stopped = std::async(std::launch::async, [target]() -> void { target->stop(); });
+    stopReturned = stopped.wait_for(kStopBound) == std::future_status::ready;
+  }
+  else
+  {
+    // The shutdown joins the runtime's threads: the one in the continuation and the stopper's.
+    shutDown = std::async(std::launch::async, [runtime]() -> void { runtime->shutdown(); });
+    REQUIRE(awaitShutDown(*runtime));
+    stopper->release.set_value();
+    stopReturned = stopper->returnedSeen.wait_for(kStopBound) == std::future_status::ready;
+  }
+  continuation->release.set_value();
+  if (!stopReturned || (shutDown.valid() && shutDown.wait_for(kStopBound) != std::future_status::ready))
+  {
+    cm_support::failAndAbandon("the stop() or the shutdown did not return");
+  }
+
+  // Every handle goes, then the context: the connection goes with it at the latest.
+  stopped = {};
+  shutDown = {};
+  httpRuntime.reset();
+  runtime.reset();
+  application.reset();
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const BoundedReply received = reply.get();
+  CHECK(received.answered);
+  CHECK(received.body == "the continuation's answer");
+  CHECK(received.closedByServer);
+  CHECK_FALSE(received.timedOut);
+  const auto gone = std::chrono::steady_clock::now() + kWait;
+  while (!runtimeAlive.expired() && std::chrono::steady_clock::now() < gone)
+  {
+    std::this_thread::yield();
+  }
+  CHECK(runtimeAlive.expired());
+}
+
+// --- work handed to a connection's strand that an adopted runtime's context never runs ---------
+
+namespace
+{
+
+/// The work an application's thread hands to a connection's strand right after the application
+/// stopped its io_context, so that the strand never runs it.
+enum class StrandWork : std::uint8_t
+{
+  /// A deferred request's continuation, resumed on the application's thread.
+  kResumedContinuation,
+  /// A request handler's answer.
+  kHandlerAnswer,
+  /// The result of a deferred request's second pass, run on the runner's hop.
+  kSecondPassResult,
+};
+
+/// What the application does once its io_context's thread left run().
+enum class ContextTeardown : std::uint8_t
+{
+  /// Lets go of every handle and destroys the context; never shuts the runtime down.
+  kDestroyContext,
+  /// Destroys the context, then shuts the runtime down.
+  kDestroyContextThenShutDown,
+};
+
+/// Counts its destruction in a counter it shares.
+class DestructionWitness
+{
+public:
+  explicit DestructionWitness(std::shared_ptr<std::atomic<int>> destroyed)
+    : destroyed_(std::move(destroyed))
+  {
+  }
+
+  ~DestructionWitness() { destroyed_->fetch_add(1); }
+
+  DestructionWitness(const DestructionWitness &) = delete;
+  DestructionWitness(DestructionWitness &&) = delete;
+  auto operator=(const DestructionWitness &) -> DestructionWitness & = delete;
+  auto operator=(DestructionWitness &&) -> DestructionWitness & = delete;
+
+private:
+  std::shared_ptr<std::atomic<int>> destroyed_;
+};
+
+/// An adopted runtime over an application's io_context with one thread: that thread stops the
+/// context and then hands @p work to the strand of a connection, so the strand never runs it. The
+/// application stops the server, lets go of it and destroys the context, then (@p teardown)
+/// shuts the runtime down. Whatever the strand's queue kept goes with the context: the runtime
+/// is freed, the work destroyed and the connection closed, and nothing touches the context once
+/// it is gone (AddressSanitizer).
+auto runStrandWorkOfDestroyedContext(StrandWork work, ContextTeardown teardown) -> void
+{
+  std::weak_ptr<mcp::runtime::Runtime> runtimeAlive;
+  const auto destroyed = std::make_shared<std::atomic<int>>(0);
+  std::future<BoundedReply> reply;
+  {
+    std::optional<ApplicationContext> application;
+    application.emplace();
+    ApplicationContext *const context = &*application;
+    std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::adopt(application->executor(), application->executor(), application->executor());
+    runtimeAlive = runtime;
+    mcp_http::HttpServerOptions options = runtimeOptions();
+    options.runtime = runtime;
+    auto httpRuntime = std::make_unique<mcp_http::HttpServerRuntime>(options);
+    options.runtime.reset();
+    const KeptResumes kept;
+    // Held by the work: destroyed with it.
+    const auto witness = std::make_shared<DestructionWitness>(destroyed);
+    if (work == StrandWork::kHandlerAnswer)
+    {
+      httpRuntime->setRequestHandler(
+        [context](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+        {
+          context->stop();
+          return textResponse(200U, "never delivered");
+        });
+    }
+    else
+    {
+      httpRuntime->setDeferrableRequestHandler(kept.handler());
+    }
+    if (work == StrandWork::kSecondPassResult)
+    {
+      httpRuntime->setGuardedSecondPassHop([](const std::function<void()> &body) -> void { body(); });
+    }
+    httpRuntime->start();
+    reply = postBounded(httpRuntime->localPort(), kClientTimeout, AfterAnswer::kDone);
+
+    if (work == StrandWork::kResumedContinuation)
+    {
+      REQUIRE(kept.awaitOne());
+      // Stopped before the hand-over: a completion port (Windows) runs what was queued before the
+      // stop, a readiness reactor leaves it queued.
+      asio::post(application->executor(),
+                 [resume = kept.take(), witness, context]() -> void
+                 {
+                   context->stop();
+                   resume([witness]() -> mcp_http::ServerResponse { return textResponse(200U, "never delivered"); });
+                 });
+    }
+    else if (work == StrandWork::kSecondPassResult)
+    {
+      REQUIRE(kept.awaitOne());
+      kept.take()(
+        [witness, context]() -> mcp_http::ServerResponse
+        {
+          context->stop();
+          return textResponse(200U, "never delivered");
+        });
+    }
+    REQUIRE(application->awaitRunReturned());
+
+    httpRuntime->stop();
+    httpRuntime.reset();
+    if (teardown == ContextTeardown::kDestroyContext)
+    {
+      runtime.reset();
+      application.reset();
+    }
+    else
+    {
+      application.reset();
+      runtime->shutdown();
+      runtime.reset();
+    }
+  }
+  const auto gone = std::chrono::steady_clock::now() + kWait;
+  while (!runtimeAlive.expired() && std::chrono::steady_clock::now() < gone)
+  {
+    std::this_thread::yield();
+  }
+  CHECK(runtimeAlive.expired());
+  CHECK(destroyed->load() == 1);
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const BoundedReply received = reply.get();
+  CHECK_FALSE(received.answered);
+  CHECK(received.closedByServer);
+  CHECK_FALSE(received.timedOut);
+}
+
+}  // namespace
+
+// The strand's queue holds the work handed to it only weakly (the run's registry owns it until
+// it runs, and the shutdown of a runtime with contexts of its own destroys what is left there).
+// An application that never shuts its adopted runtime down destroys its io_context instead: the
+// work the strand did not run goes with the context, and with it the connection and the runtime
+// it held.
+TEST_CASE("http runtime: work queued for a connection's strand on an adopted runtime goes with the application's io_context, which frees the runtime and closes the connection",
+          "[concurrency][gap]")
+{
+  StrandWork work = StrandWork::kResumedContinuation;
+  SECTION("a resumed continuation") {}
+  SECTION("a request handler's answer")
+  {
+    work = StrandWork::kHandlerAnswer;
+  }
+  SECTION("the result of a second pass")
+  {
+    work = StrandWork::kSecondPassResult;
+  }
+  runStrandWorkOfDestroyedContext(work, ContextTeardown::kDestroyContext);
+}
+
+// As above, and the application shuts the runtime down after its io_context is gone: the work is
+// gone already, so the shutdown destroys nothing that lived on that context.
+TEST_CASE("http runtime: a runtime shut down after the application destroyed its io_context with work queued for a connection's strand touches nothing of that context",
+          "[concurrency][gap]")
+{
+  StrandWork work = StrandWork::kResumedContinuation;
+  SECTION("a resumed continuation") {}
+  SECTION("a request handler's answer")
+  {
+    work = StrandWork::kHandlerAnswer;
+  }
+  SECTION("the result of a second pass")
+  {
+    work = StrandWork::kSecondPassResult;
+  }
+  runStrandWorkOfDestroyedContext(work, ContextTeardown::kDestroyContextThenShutDown);
+}
+
+// The application shuts its adopted runtime down while its stopped io_context still holds a
+// continuation queued for a connection's strand: the shutdown leaves it to the context, as the
+// context holds it, and destroys none of it - nothing that lives on that context is destroyed on
+// the thread that shuts the runtime down, which may run while another thread destroys the context.
+// The continuation goes with the context, and with it the connection and the runtime it held.
+TEST_CASE("http runtime: the shutdown of an adopted runtime leaves a continuation queued for a connection's strand to the application's io_context, which destroys it",
+          "[concurrency][gap]")
+{
+  std::weak_ptr<mcp::runtime::Runtime> runtimeAlive;
+  const auto destroyed = std::make_shared<std::atomic<int>>(0);
+  int destroyedByShutdown = -1;
+  std::future<BoundedReply> reply;
+  {
+    std::optional<ApplicationContext> application;
+    application.emplace();
+    ApplicationContext *const context = &*application;
+    std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::adopt(application->executor(), application->executor(), application->executor());
+    runtimeAlive = runtime;
+    mcp_http::HttpServerOptions options = runtimeOptions();
+    options.runtime = runtime;
+    auto httpRuntime = std::make_unique<mcp_http::HttpServerRuntime>(options);
+    options.runtime.reset();
+    const KeptResumes kept;
+    httpRuntime->setDeferrableRequestHandler(kept.handler());
+    httpRuntime->start();
+    reply = postBounded(httpRuntime->localPort(), kClientTimeout, AfterAnswer::kDone);
+    REQUIRE(kept.awaitOne());
+    // The application's thread stops the context and then resumes the request, so the strand never
+    // runs the continuation, which alone holds the witness. The stop comes first: a completion port
+    // (Windows) runs what was queued before the stop, a readiness reactor leaves it queued.
+    asio::post(application->executor(),
+               [resume = kept.take(), destroyed, context]() -> void
+               {
+                 context->stop();
+                 resume([witness = std::make_shared<DestructionWitness>(destroyed)]() -> mcp_http::ServerResponse { return textResponse(200U, "never delivered"); });
+               });
+    REQUIRE(application->awaitRunReturned());
+
+    httpRuntime->stop();
+    httpRuntime.reset();
+    runtime->shutdown();
+    destroyedByShutdown = destroyed->load();
+    runtime.reset();
+    application.reset();
+  }
+  CHECK(destroyedByShutdown == 0);
+  const auto gone = std::chrono::steady_clock::now() + kWait;
+  while (!runtimeAlive.expired() && std::chrono::steady_clock::now() < gone)
+  {
+    std::this_thread::yield();
+  }
+  CHECK(runtimeAlive.expired());
+  CHECK(destroyed->load() == 1);
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const BoundedReply received = reply.get();
+  CHECK_FALSE(received.answered);
+  CHECK(received.closedByServer);
+  CHECK_FALSE(received.timedOut);
+}
+
+// The shutdown of an adopted runtime stops none of the application's threads: the application's
+// io_context still runs what it holds, also the work handed to a connection's strand before the
+// shutdown, and the request gets that answer. Here the application's only thread is busy while the
+// work is handed over and the runtime is shut down, and runs the work afterwards. The work is the
+// only one the connection's strand holds then: a strand that holds more runs the first, and the
+// rest go with the context, because the strand goes on through the runtime's executor, which runs
+// nothing once the runtime is shut down.
+TEST_CASE("http runtime: work handed to a connection's strand before an adopted runtime's shutdown runs on the application's io_context, and the request gets its answer",
+          "[concurrency][gap]")
+{
+  bool handlerAnswer = false;
+  SECTION("a continuation resumed before the shutdown") {}
+  SECTION("a request handler's answer")
+  {
+    handlerAnswer = true;
+  }
+
+  ApplicationContext application;
+  ApplicationContext *const context = &application;
+  std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::adopt(application.executor(), application.executor(), application.executor());
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  auto httpRuntime = std::make_unique<mcp_http::HttpServerRuntime>(options);
+  options.runtime.reset();
+  // Keeps the application's only thread from when it runs it until released: what is posted to
+  // the context meanwhile waits behind it.
+  const auto busy = std::make_shared<HeldStep>();
+  const auto keepBusy = [context, busy]() -> void
+  {
+    asio::post(context->executor(),
+               [busy]() -> void
+               {
+                 busy->entered.set_value();
+                 static_cast<void>(busy->released.wait_for(kStopBound));
+               });
+  };
+  const KeptResumes kept;
+  if (handlerAnswer)
+  {
+    httpRuntime->setRequestHandler(
+      [keepBusy](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+      {
+        // Queued before the answer, which the server hands to the strand once this call returned.
+        keepBusy();
+        return textResponse(200U, "the handler's answer");
+      });
+  }
+  else
+  {
+    httpRuntime->setDeferrableRequestHandler(kept.handler());
+  }
+  httpRuntime->start();
+  std::future<BoundedReply> reply = postBounded(httpRuntime->localPort(), kClientTimeout, AfterAnswer::kDone);
+  if (!handlerAnswer)
+  {
+    REQUIRE(kept.awaitOne());
+    // The handler's deferral reaches the strand first.
+    REQUIRE(application.awaitQueuedWorkRan());
+    keepBusy();
+  }
+  REQUIRE(busy->enteredSeen.wait_for(kWait) == std::future_status::ready);
+  if (!handlerAnswer)
+  {
+    // Handed to the strand while the application's thread is busy: queued behind it.
+    kept.take()([]() -> mcp_http::ServerResponse { return textResponse(200U, "the continuation's answer"); });
+  }
+
+  runtime->shutdown();
+  busy->release.set_value();
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const BoundedReply received = reply.get();
+  CHECK(received.answered);
+  CHECK(received.body == (handlerAnswer ? "the handler's answer" : "the continuation's answer"));
+  CHECK_FALSE(received.timedOut);
+
+  httpRuntime->stop();
+  httpRuntime.reset();
+  runtime.reset();
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers,

@@ -72,8 +72,9 @@ public:
    * descend into the instance, such as a tree node referring to itself
    * through `properties` or `items`, remain valid), references nesting
    * subschema applications deeper than `options.budget.maxSchemaDepth`,
-   * a `$schema` below a document root that names another dialect than the
-   * document, a referenced document of another dialect than the root
+   * a `$schema` below a document root that is not the exact identifier of
+   * the document's dialect (another dialect, or another spelling of the
+   * same one), a referenced document of another dialect than the root
    * (except the dialect meta-schemas), and, in drafts 4, 6 and 7,
    * references that cycle through the content of unknown keywords.
    *

@@ -18,9 +18,11 @@ from make_evidence import (  # noqa: E402
     Result,
     build_record,
     case_result,
+    derive_results,
     load_catch2_junit,
     load_conformance,
     load_ctest_junit,
+    load_policy,
     main,
     resolve,
     write_once,
@@ -383,6 +385,156 @@ class EndToEndTests(EvidenceTestBase):
             run_gate(self.repo, out.parent, COMMIT, True),
             [f"TSK-P-003: state prefix has no fail, crash or timeout result in the evidence for commit {COMMIT}"],
         )
+
+
+SOAK_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="(empty)" tests="2" failures="{failures}">
+  <testcase name="mcp_sdk_test_runtime" classname="mcp_sdk_test_runtime" time="100" status="run">
+    <properties><property name="cmake_labels" value="cm;concurrency;mode_legacy"/></properties>
+  </testcase>
+  <testcase name="{second}" classname="{second}" time="50" status="{status}">
+    {failure}<properties><property name="cmake_labels" value="{labels}"/></properties>
+  </testcase>
+</testsuite>
+"""
+
+
+def soak_xml(second="mcp_sdk_test_client_model", status="run", labels="cm;concurrency"):
+    failure = '<failure message="Failed"/>' if status == "fail" else ""
+    return SOAK_XML.format(failures=1 if status == "fail" else 0, second=second, status=status, failure=failure, labels=labels)
+
+
+def bench_record(at64=None, **fields):
+    """A record of a full benchmark run; at64 maps (transport, method) to (req/s, p50 ms) at 64."""
+    runs = []
+    for transport in ("stdio", "http"):
+        for method in ("ping", "tools/call"):
+            for concurrency in (1, 64):
+                throughput, p50 = (at64 or {}).get((transport, method), (1000.0, 2.0)) if concurrency == 64 else (500.0, 0.1)
+                runs.append({"transport": transport, "method": method, "concurrency": concurrency, "requests": 200, "throughput_rps": throughput, "latency_ms": {"p50": p50}})
+    record = {"tool": "mcp_sdk_bench_roundtrip", "commit": "c", "os": "Darwin 27.0.0 arm64", "hardware_concurrency": 16, "build_type": "Release", "quick": False, "background_errors": 0, "runs": runs}
+    record.update(fields)
+    return record
+
+
+class DerivedInputTests(EvidenceTestBase):
+    """The lanes whose results are not test cases: policy (L7), soak (L8) and benchmark (L9)."""
+
+    def derive(self, scenarios=(), policy=(), bench=(), baseline=None, repeat=None, sanitizer=None, ctest=()):
+        return derive_results(list(scenarios), policy=list(policy), bench=list(bench), bench_baseline=baseline, repeat=repeat, sanitizer=sanitizer, ctest_paths=list(ctest))
+
+    def bench(self, at64=None, name="bench.json", **fields):
+        return self.tmp.write(name, json.dumps(bench_record(at64, **fields)))
+
+    def test_a_policy_record_resolves_its_named_checks_ahead_of_the_case(self):
+        checks = {"record-equals-target": {"result": "pass", "problems": []}, "this-capture-listed": {"result": "fail", "problems": ["x"]}}
+        path = self.tmp.write("policy.json", json.dumps({"patterns": {}, "total_enforced": 0, "checks": checks}))
+        derived, reasons = self.derive(policy=[path])
+        self.assertEqual(derived, {"policy:record-equals-target": Result("pass", 0), "policy:this-capture-listed": Result("fail", 0)})
+        self.assertEqual(reasons, [])
+        target = scenario("TSK-P-001", "policy:record-equals-target", "policy: the record equals the target", lane="L7")
+        self.assertEqual(resolve(target, {}, {}, {}, [], derived), Result("pass", 0))
+        self.assertEqual(resolve(scenario("TSK-N-001", "policy:this-capture-listed", "statement", lane="L7"), {}, {}, {}, [], derived), Result("fail", 0))
+        self.assertEqual(resolve(scenario("TSK-N-002", "policy:no-unapproved-entry", "statement", lane="L7"), {}, {}, {}, [], derived), Result("not-run", 0))
+
+    def test_a_policy_record_without_named_checks_is_refused(self):
+        for text in ('{"patterns": {}, "total_enforced": 0}', '{"checks": {"a": {"result": "maybe"}}}', "[]"):
+            with self.subTest(text=text):
+                with self.assertRaises(EvidenceError):
+                    load_policy([self.tmp.write("policy.json", text)])
+
+    def test_a_benchmark_within_the_threshold_passes(self):
+        baseline = self.bench(name="base.json")
+        now = self.bench({("http", "ping"): (901.0, 2.19)})
+        derived, reasons = self.derive(bench=[now], baseline=baseline)
+        self.assertEqual(derived, {"bench:no-failure": Result("pass", 0), "bench:within-threshold": Result("pass", 0)})
+        self.assertEqual(reasons, [])
+
+    def test_a_benchmark_outside_the_threshold_fails(self):
+        baseline = self.bench(name="base.json")
+        cases = {
+            "throughput": ({("http", "ping"): (899.0, 2.0)}, "bench:within-threshold: bench.json: http ping at 64: 899 req/s, below 0.9 x 1000"),
+            "median": ({("stdio", "tools/call"): (1000.0, 2.21)}, "bench:within-threshold: bench.json: stdio tools/call at 64: median 2.210 ms, above 1.1 x 2.000"),
+        }
+        for name, (at64, reason) in cases.items():
+            with self.subTest(name=name):
+                derived, reasons = self.derive(bench=[self.bench(at64)], baseline=baseline)
+                self.assertEqual(derived["bench:within-threshold"], Result("fail", 0))
+                self.assertEqual(derived["bench:no-failure"], Result("pass", 0))
+                self.assertEqual(reasons, [reason])
+
+    def test_records_of_another_machine_or_of_a_quick_run_are_not_compared(self):
+        baseline = self.bench(name="base.json")
+        cases = {
+            "machine": ({"hardware_concurrency": 8}, "bench:within-threshold: bench.json has hardware_concurrency 8, the baseline 16"),
+            "quick": ({"quick": True}, "bench:within-threshold: bench.json is not the record of a full run"),
+        }
+        for name, (fields, reason) in cases.items():
+            with self.subTest(name=name):
+                derived, reasons = self.derive(bench=[self.bench(**fields)], baseline=baseline)
+                self.assertEqual(derived["bench:within-threshold"], Result("fail", 0))
+                self.assertEqual(reasons, [reason])
+
+    def test_a_benchmark_with_a_missing_scenario_or_a_background_error_fails_no_failure(self):
+        partial = bench_record()
+        partial["runs"] = [run for run in partial["runs"] if run["transport"] == "stdio"]
+        derived, reasons = self.derive(bench=[self.tmp.write("partial.json", json.dumps(partial))])
+        self.assertEqual(derived, {"bench:no-failure": Result("fail", 0)})
+        self.assertEqual(reasons, ["bench:no-failure: partial.json has no requests for http ping at 1, http ping at 64, http tools/call at 1, http tools/call at 64"])
+        derived, reasons = self.derive(bench=[self.bench(background_errors=2)])
+        self.assertEqual(derived, {"bench:no-failure": Result("fail", 0)})
+        self.assertEqual(reasons, ["bench:no-failure: bench.json reports 2 background errors"])
+
+    def test_a_malformed_benchmark_record_is_refused(self):
+        broken = bench_record()
+        del broken["runs"][0]["latency_ms"]
+        for record in (broken, dict(bench_record(), tool="other")):
+            with self.subTest(tool=record["tool"]):
+                with self.assertRaises(EvidenceError):
+                    self.derive(bench=[self.tmp.write("bench.json", json.dumps(record))])
+
+    def test_a_soak_passes_only_with_its_repeat_count_its_sanitizer_its_label_and_every_run_passed(self):
+        soak = [scenario("TSK-P-001", "soak:concurrency", "statement", lane="L8")]
+        cases = {
+            "pass": (soak_xml(), 200, "thread", []),
+            "short": (soak_xml(), 100, "thread", ["soak:concurrency: each test ran at most 100 times, the soak needs 200"]),
+            "sanitizer": (soak_xml(), 200, "address", ["soak:concurrency: the build's sanitizer is 'address', the soak needs 'thread'"]),
+            "label": (soak_xml(second="mcp_sdk_test_smoke", labels="smoke"), 200, "thread", ["soak:concurrency: tests without the label 'concurrency': mcp_sdk_test_smoke"]),
+            "failed": (soak_xml(status="fail"), 200, "thread", ["soak:concurrency: tests that did not pass every run: mcp_sdk_test_client_model"]),
+        }
+        for name, (xml, repeat, sanitizer, expected) in cases.items():
+            with self.subTest(name=name):
+                path = self.tmp.write("soak.xml", xml)
+                derived, reasons = self.derive(soak, repeat=repeat, sanitizer=sanitizer, ctest=[path])
+                self.assertEqual(derived, {"soak:concurrency": Result("fail" if expected else "pass", 150000)})
+                self.assertEqual(reasons, expected)
+        derived, _ = self.derive(soak, sanitizer="thread", ctest=[self.tmp.write("soak.xml", soak_xml())])
+        self.assertEqual(derived, {})
+
+    def test_the_command_line_resolves_benchmark_scenarios(self):
+        self.tmp.write("tests/extensions/rows.json", json.dumps({"rows": [{"id": "TSK-01", "package": "TSK", "required": True, "polarity": "both"}]}))
+        self.tmp.write(
+            "tests/extensions/registry/tsk.json",
+            json.dumps(
+                {
+                    "package": "TSK",
+                    "scenarios": [
+                        {"id": "TSK-P-901", "polarity": "positive", "rows": ["TSK-01"], "lane": "L9", "lane_kind": "milestone", "test": "bench:within-threshold", "case": "within"},
+                        {"id": "TSK-N-902", "polarity": "negative", "rows": ["TSK-01"], "lane": "L9", "lane_kind": "milestone", "test": "bench:no-failure", "case": "no failure"},
+                    ],
+                }
+            ),
+        )
+        baseline = self.bench(name="base.json")
+        now = self.bench({("http", "ping"): (800.0, 2.0)})
+        out = self.tmp.path / "evidence" / "l9.json"
+        arguments = ["--root", str(self.tmp.path), "--lane", "L9-bench-macos", "--out", str(out), "--exit-code", "0", "--compiler", "clang"]
+        arguments += ["--started-at", "s", "--finished-at", "f", "--commit", COMMIT, "--bench", str(now), "--bench-baseline", str(baseline)]
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(main(arguments), 0)
+        self.assertIn("NOTE: bench:within-threshold: bench.json: http ping at 64: 800 req/s, below 0.9 x 1000", printed.getvalue())
+        results = {entry["id"]: entry["result"] for entry in json.loads(out.read_text())["scenarios"]}
+        self.assertEqual(results, {"TSK-P-901": "fail", "TSK-N-902": "pass"})
 
 
 if __name__ == "__main__":

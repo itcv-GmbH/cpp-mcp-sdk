@@ -10,7 +10,7 @@ namespace mcp::transport::http
 {
 
 /// The interface the Streamable HTTP transport reaches a session registry
-/// through (plan section 6.8, "HTTP server and runner (HSV)").
+/// through.
 ///
 /// A StreamableHttpServerRunner attaches its registry with
 /// StreamableHttpServer::setSessionDirectory(). Without one, the transport

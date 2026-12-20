@@ -16,10 +16,13 @@ Backends (selected automatically from the build directory unless
           comes from llvm-cov's own merged summaries (gap/column aware).
           Data is isolated per mode through LLVM_PROFILE_FILE.
     lcov  GNU -> --coverage .gcda/.gcno files:
-          per mode: wipe stale .gcda, capture `lcov --capture --initial`
-          (all .gcno, zero counts - keeps never-executed objects in the
-          denominator), run the mode's tests, capture again, and merge the
-          two tracefiles into the mode's trace.
+          once per run, before any test: wipe stale .gcda and capture
+          `lcov --capture --initial` (all .gcno, zero counts - keeps
+          never-executed objects in the denominator); per mode: wipe stale
+          .gcda, run the mode's tests, capture, and merge the capture with
+          the initial tracefile into the mode's trace. lcov 2.0 and newer
+          capture with --parallel <available CPUs>. Every lcov step and every
+          mode's test run prints its duration.
 
 Determinism:
     * fresh coverage data per invocation - no reuse of stale artifacts;
@@ -36,6 +39,10 @@ Commands:
              into the baseline directory (default: <repo>/tools/coverage/baseline).
     compare  same pipeline, then print per-module deltas against baselines.
 
+Mode selection: every mode of the profiles file by default; one or more
+``--mode <id>`` options restrict the run (and the gate) to those modes. Each
+selected mode keeps its own threshold.
+
 Exit codes: 0 on success, 1 on any technical failure or gate failure.
 """
 
@@ -46,6 +53,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -227,6 +235,37 @@ def mode_test_env(mode, extra_env):
     env = dict(mode.get("env", {}))
     env.update(extra_env)
     return env
+
+
+def select_modes(modes, wanted):
+    """Profile modes restricted to the ids in ``wanted``, in profile order.
+
+    ``wanted`` empty or None selects every mode. An id the profiles do not
+    define is a technical failure: a typo must not gate nothing.
+    """
+    if not wanted:
+        return list(modes)
+    known = [mode.get("id") for mode in modes]
+    unknown = sorted(set(wanted) - set(known))
+    if unknown:
+        raise CoverageError("unknown mode(s) %s; the profiles define: %s"
+                            % (", ".join(unknown), ", ".join(str(mode_id) for mode_id in known)))
+    return [mode for mode in modes if mode.get("id") in wanted]
+
+
+def parse_lcov_version(text):
+    """(major, minor) from `lcov --version` output, None when absent."""
+    match = re.search(r"LCOV version (\d+)\.(\d+)", text or "")
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def available_cpu_count():
+    """CPUs this process may run on (its affinity mask where the OS has one)."""
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
 
 
 def load_json(path, what):
@@ -468,6 +507,8 @@ class Runner:
         self.data_dir = self.out_dir / "data"
         self._collected = None
         self._library_objects_cache = None
+        self._lcov_initial_file = None
+        self._lcov_parallel_args = None
         self._gate_enabled = getattr(args, "gate", False)
         self._record_baseline = getattr(args, "record_baseline", False)
         self._compare_baseline = getattr(args, "compare_baseline", False)
@@ -489,6 +530,14 @@ class Runner:
             tail = "\n".join(text.strip()[-6000:] for text in (proc.stdout, proc.stderr) if text and text.strip())
             raise CoverageError("command failed (%d): %s\n%s" % (proc.returncode, label, tail))
         return proc
+
+    def _run_timed(self, step, argv, env=None, cwd=None):
+        """``_run`` that prints the step's duration, also when it fails."""
+        started = time.monotonic()
+        try:
+            return self._run(argv, env=env, cwd=cwd)
+        finally:
+            print("[coverage] %s: %.1f s" % (step, time.monotonic() - started), flush=True)
 
     def _selected_tests(self, mode):
         """Test binaries ctest will run for this mode (deduped, sorted)."""
@@ -523,7 +572,7 @@ class Runner:
         argv += list(mode.get("ctest_args", []))
         env = mode_test_env(mode, extra_env)
         try:
-            self._run(argv, env=env, cwd=self.repo_root)
+            self._run_timed("mode %r tests" % mode["id"], argv, env=env, cwd=self.repo_root)
         except CoverageError as exc:
             raise CoverageError("test run failed for mode %r (coverage data discarded): %s"
                                 % (mode["id"], exc))
@@ -713,27 +762,23 @@ class Runner:
         if self.verbose and removed:
             print("[coverage] removed %d stale .gcda files" % removed, flush=True)
 
-        # Zero baseline from .gcno BEFORE the run: objects no test binary
-        # executes would otherwise produce no .gcda and vanish from the
-        # trace (a wholesale exclusion). --initial reports every instrumented
-        # line with count 0; merging it keeps the denominator complete.
-        initial_file = self.data_dir / ("mode-" + mode_id + "-initial.info")
-        self._run([self.lcov, "--capture", "--initial", "--directory", str(self.build_dir),
-                   "--quiet", "--ignore-errors", "mismatch",
-                   "--output-file", str(initial_file)])
+        initial_file = self._lcov_initial_trace()
 
         self._run_tests(mode, {})
 
         raw_file = self.data_dir / ("mode-" + mode_id + "-raw.info")
-        self._run([self.lcov, "--capture", "--directory", str(self.build_dir),
-                   "--quiet", "--ignore-errors", "mismatch",
-                   "--output-file", str(raw_file)])
+        self._run_timed("mode %r lcov capture" % mode_id,
+                        [self.lcov, "--capture", "--directory", str(self.build_dir),
+                         "--quiet", "--ignore-errors", "mismatch"]
+                        + self._lcov_capture_parallelism()
+                        + ["--output-file", str(raw_file)])
 
         info_file = self.data_dir / ("mode-" + mode_id + ".info")
-        self._run([self.lcov, "--add-tracefile", str(initial_file),
-                   "--add-tracefile", str(raw_file),
-                   "--output-file", str(info_file),
-                   "--quiet", "--ignore-errors", "mismatch"])
+        self._run_timed("mode %r lcov merge" % mode_id,
+                        [self.lcov, "--add-tracefile", str(initial_file),
+                         "--add-tracefile", str(raw_file),
+                         "--output-file", str(info_file),
+                         "--quiet", "--ignore-errors", "mismatch"])
         try:
             raw = info_file.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
@@ -745,13 +790,51 @@ class Runner:
             raise CoverageError("mode %r ran but produced no lcov coverage data" % mode_id)
         return self._normalize_file_lines(file_lines), []
 
+    def _lcov_initial_trace(self):
+        """Zero-count baseline of every instrumented line, captured once per run.
+
+        Objects no test binary executes produce no .gcda and would vanish
+        from a mode's trace (a wholesale exclusion); `--initial` reports
+        every instrumented line of every .gcno with count 0, and merging it
+        into each mode's capture keeps the denominator complete. The first
+        mode calls this after wiping the .gcda files and before its tests,
+        so the baseline is the same for every mode and is reused.
+        """
+        if self._lcov_initial_file is None:
+            initial_file = self.data_dir / "initial.info"
+            self._run_timed("lcov capture --initial",
+                            [self.lcov, "--capture", "--initial", "--directory", str(self.build_dir),
+                             "--quiet", "--ignore-errors", "mismatch"]
+                            + self._lcov_capture_parallelism()
+                            + ["--output-file", str(initial_file)])
+            self._lcov_initial_file = initial_file
+        return self._lcov_initial_file
+
+    def _lcov_capture_parallelism(self):
+        """`--parallel <CPUs>` for lcov 2.0 and newer; older lcov has no such option.
+
+        lcov 2.x captures on one process unless told otherwise; with the
+        option it forks up to that many children to process .gcda/.gcno files.
+        """
+        if self._lcov_parallel_args is None:
+            output = self._run([self.lcov, "--version"]).stdout
+            version = parse_lcov_version(output)
+            if version is not None and version >= (2, 0):
+                self._lcov_parallel_args = ["--parallel", str(available_cpu_count())]
+            else:
+                self._lcov_parallel_args = []
+            print("[coverage] %s; capture options: %s"
+                  % (output.strip() or "lcov version unknown",
+                     " ".join(self._lcov_parallel_args) or "single process"), flush=True)
+        return self._lcov_parallel_args
+
     # -- pipeline -----------------------------------------------------------
 
-    def collect_all_modes(self, profiles):
-        """Run every mode; returns {mode_id: {"mode": ..., "metrics": ...}}."""
+    def collect_all_modes(self, modes):
+        """Run the given modes; returns {mode_id: {"mode": ..., "metrics": ...}}."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
         results = {}
-        for mode in profiles["modes"]:
+        for mode in modes:
             mode_id = mode.get("id")
             if not mode_id:
                 raise CoverageError("profiles contain a mode without 'id'")
@@ -775,6 +858,7 @@ class Runner:
         modes = profiles.get("modes")
         if not modes:
             raise CoverageError("profiles file %s defines no modes" % args.profiles)
+        modes = select_modes(modes, args.modes)
         self.exemptions = load_exemptions(args.exemptions)
         mode_thresholds = {}
         for mode in modes:
@@ -782,7 +866,7 @@ class Runner:
             if override is not None:
                 mode_thresholds[mode["id"]] = override
 
-        collected = self.collect_all_modes(profiles)
+        collected = self.collect_all_modes(modes)
         metrics_by_mode = {mode_id: item["metrics"] for mode_id, item in collected.items()}
         decision = gate_decision(metrics_by_mode, self.threshold, mode_thresholds)
         summary = self._build_summary(profiles, decision, args)
@@ -892,8 +976,9 @@ class Runner:
                 continue
             html_dir = self.out_dir / ("coverage-html-" + mode_id)
             try:
-                self._run([self.genhtml, str(info_file), "-o", str(html_dir),
-                           "--quiet", "--ignore-errors", "mismatch"])
+                self._run_timed("mode %r genhtml" % mode_id,
+                                [self.genhtml, str(info_file), "-o", str(html_dir),
+                                 "--quiet", "--ignore-errors", "mismatch"])
                 print("[coverage] wrote %s" % (html_dir / "index.html"), flush=True)
             except CoverageError as exc:
                 print("[coverage] genhtml skipped for mode %r: %s" % (mode_id, exc), flush=True)
@@ -958,6 +1043,9 @@ def build_arg_parser():
     parser.add_argument("--profiles", default=None,
                         help="mode profiles JSON (default: "
                              "<repo>/tools/coverage/coverage_profiles.json)")
+    parser.add_argument("--mode", dest="modes", action="append", default=None, metavar="ID",
+                        help="collect and gate only this mode of the profiles file "
+                             "(repeatable; default: every mode)")
     parser.add_argument("--exemptions", default=None,
                         help="exemption manifest JSON (default: "
                              "<repo>/tools/coverage/coverage_exemptions.json)")
